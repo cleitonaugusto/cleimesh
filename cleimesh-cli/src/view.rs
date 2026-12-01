@@ -44,7 +44,7 @@ fn when(ts_ms: u64) -> String {
 }
 
 fn short_agent(holder: &str) -> String {
-    for (prefix, name) in [("claude-code:session:", "Claude Code"), ("codex:session:", "Codex")] {
+    for (prefix, name) in [("claude-code:session:", "Claude Code"), ("codex:session:", "Codex"), ("agenthook:session:", "AgentHook")] {
         if let Some(session) = holder.strip_prefix(prefix) {
             return format!("{name} session {}", session.chars().take(8).collect::<String>());
         }

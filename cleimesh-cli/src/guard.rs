@@ -31,6 +31,10 @@ pub enum AgentKind {
     #[default]
     ClaudeCode,
     Codex,
+    /// Any runtime that publishes AgentHook events (agenthook.org): the hook
+    /// reads the envelope and answers with an AgentHook `decision`.
+    #[value(name = "agenthook")]
+    AgentHook,
 }
 
 impl AgentKind {
@@ -38,6 +42,7 @@ impl AgentKind {
         match self {
             AgentKind::ClaudeCode => "claude-code",
             AgentKind::Codex => "codex",
+            AgentKind::AgentHook => "agenthook",
         }
     }
     fn holder(self, session: &str) -> String {
@@ -87,6 +92,9 @@ pub struct HookInput {
     pub tool_input: Value,
     #[serde(default)]
     pub agent_id: Option<String>,
+    /// The runtime that published the event, when it says (AgentHook `source`).
+    #[serde(default)]
+    pub source: Option<String>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -469,7 +477,7 @@ pub fn hook(input: &HookInput, paths: &Paths) -> anyhow::Result<Verdict> {
     }
     let mut params = json!({
         "profile": GUARD_PROFILE,
-        "caller": paths.agent.name(),
+        "caller": input.source.as_deref().unwrap_or(paths.agent.name()),
         "session": input.session_id,
         "tool": input.tool_name,
         "input_sha256": cleimesh_p2p::receipts::json_sha256(&input.tool_input),
@@ -502,14 +510,58 @@ pub fn hook(input: &HookInput, paths: &Paths) -> anyhow::Result<Verdict> {
     })
 }
 
+/// An AgentHook envelope as the guard's input: file reads and writes by
+/// `resource_kind`/`action`, shell commands, fetches and searches mapped to
+/// the tools the policy knows; anything else keeps its own name.
+pub fn from_agenthook(env: &Value) -> anyhow::Result<HookInput> {
+    let s = |k: &str| env[k].as_str().map(str::to_string);
+    let session = s("session_id").or_else(|| s("correlation_id")).ok_or_else(|| anyhow::anyhow!("AgentHook event without session_id or correlation_id"))?;
+    let cwd = env["metadata"]["cwd"].as_str().map(str::to_string).or_else(|| std::env::current_dir().ok().map(|d| d.display().to_string())).unwrap_or_default();
+    let tool = s("tool_name").unwrap_or_default();
+    let input = env["tool_input"].clone();
+    let lower = tool.to_lowercase();
+    let action = s("action").unwrap_or_default().to_lowercase();
+    let resource = s("resource");
+    let (tool_name, tool_input) = if s("resource_kind").as_deref() == Some("file") && resource.is_some() {
+        let r = resource.clone().unwrap();
+        if ["read", "list", "search", "open"].contains(&action.as_str()) { ("Read".to_string(), json!({"file_path": r})) } else { ("Write".to_string(), json!({"file_path": r})) }
+    } else if input["command"].is_string() || ["bash", "shell", "exec", "exec_command", "run_command", "terminal", "sh"].contains(&lower.as_str()) {
+        ("Bash".to_string(), json!({"command": input["command"].as_str().or_else(|| input["cmd"].as_str()).unwrap_or("")}))
+    } else if ["webfetch", "web_fetch", "fetch", "browse", "read_url"].contains(&lower.as_str()) {
+        ("WebFetch".to_string(), json!({"url": input["url"].as_str().or(resource.as_deref()).unwrap_or("")}))
+    } else if ["websearch", "web_search", "search_web"].contains(&lower.as_str()) {
+        ("WebSearch".to_string(), input)
+    } else {
+        (tool, input)
+    };
+    Ok(HookInput { session_id: session, cwd, hook_event_name: s("event_type").unwrap_or_default(), tool_name, tool_input, agent_id: s("agent_id"), source: s("source") })
+}
+
+/// AgentHook transport: the envelope on stdin, `{event_id, decision, reason}`
+/// on stdout. Every failure answers `deny`.
+fn run_agenthook(raw: &[u8], paths: &Paths) -> i32 {
+    let env: Value = serde_json::from_slice(raw).unwrap_or(Value::Null);
+    let event_id = env["event_id"].clone();
+    let result = if env.is_null() { Err(anyhow::anyhow!("unreadable AgentHook event")) } else { from_agenthook(&env).and_then(|i| hook(&i, paths)) };
+    let answer = match result {
+        Ok(Verdict::Allow { .. }) => json!({"event_id": event_id, "decision": "allow"}),
+        Ok(Verdict::Deny(why)) => json!({"event_id": event_id, "decision": "deny", "reason": format!("cleimesh guard: {why}")}),
+        Err(e) => json!({"event_id": event_id, "decision": "deny", "reason": format!("cleimesh guard could not decide ({e}); it fails closed")}),
+    };
+    println!("{answer}");
+    0
+}
+
 /// `cleimesh guard hook`: reads Claude Code's hook input on stdin. Exit 0
 /// lets the call go on to Claude Code's own permissions; exit 2 refuses it
 /// with the reason on stderr. Every failure refuses.
 pub fn run_hook(paths: &Paths) -> i32 {
     let mut raw = Vec::new();
-    let result = std::io::stdin()
-        .take(16 * 1024 * 1024)
-        .read_to_end(&mut raw)
+    let read = std::io::stdin().take(16 * 1024 * 1024).read_to_end(&mut raw);
+    if paths.agent == AgentKind::AgentHook {
+        return run_agenthook(&raw, paths);
+    }
+    let result = read
         .map_err(anyhow::Error::from)
         .and_then(|_| serde_json::from_slice::<HookInput>(&raw).map_err(|e| anyhow::anyhow!("unreadable hook input: {}", e)))
         .and_then(|input| hook(&input, paths));
@@ -567,6 +619,7 @@ pub fn hook_entry(exe: &Path, agent: AgentKind, extra: &[String]) -> Value {
     match agent {
         AgentKind::ClaudeCode => json!({"matcher": "*", "hooks": [{"type": "command", "command": command, "timeout": 30, "onFailure": "block"}]}),
         AgentKind::Codex => json!({"matcher": ".*", "hooks": [{"type": "command", "command": command, "timeout": 30, "statusMessage": "cleimesh guard"}]}),
+        AgentKind::AgentHook => json!({"command": command}),
     }
 }
 
@@ -706,6 +759,20 @@ mod tests {
         for c in ["cat ~/notes.txt", "cat /etc/passwd", "cat .env", "grep -r key /home/u", "head ../other/file", "cat ~/.ssh/id_rsa"] {
             assert!(matches!(p.decide("Bash", &bash(c), true), Verdict::Deny(_)), "{c}");
         }
+    }
+
+    #[test]
+    fn an_agenthook_envelope_maps_onto_the_same_rules() {
+        let env = json!({"schema_version": 1, "event_id": "e1", "event_type": "PreToolUse", "timestamp": "2026-04-25T15:42:09.123Z",
+            "source": "hermes", "session_id": "s9", "tool_name": "read", "tool_input": {"path": "/w/a.md"}, "action": "read",
+            "resource_kind": "file", "resource": "/w/a.md", "metadata": {"cwd": "/w"}});
+        let i = from_agenthook(&env).unwrap();
+        assert_eq!((i.tool_name.as_str(), i.tool_input["file_path"].as_str(), i.cwd.as_str(), i.source.as_deref()), ("Read", Some("/w/a.md"), "/w", Some("hermes")));
+        let sh = from_agenthook(&json!({"event_type": "PreToolUse", "session_id": "s", "tool_name": "terminal", "tool_input": {"command": "git push"}})).unwrap();
+        assert_eq!((sh.tool_name.as_str(), sh.tool_input["command"].as_str()), ("Bash", Some("git push")));
+        let w = from_agenthook(&json!({"event_type": "PreToolUse", "session_id": "s", "tool_name": "edit", "action": "write", "resource_kind": "file", "resource": "/w/CLAUDE.md"})).unwrap();
+        assert_eq!((w.tool_name.as_str(), w.tool_input["file_path"].as_str()), ("Write", Some("/w/CLAUDE.md")));
+        assert!(from_agenthook(&json!({"event_type": "PreToolUse", "tool_name": "x"})).is_err());
     }
 
     #[test]

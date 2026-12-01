@@ -217,3 +217,27 @@ fn codex_sessions_are_guarded_the_same_way() {
     assert_eq!(entry["matcher"], ".*");
     assert!(entry["hooks"][0]["command"].as_str().unwrap().ends_with("guard hook --agent codex"));
 }
+
+#[test]
+fn an_agenthook_publisher_gets_a_decision_on_stdout() {
+    let e = Env::new();
+    let run = |env: Value| -> Value {
+        let mut child = Command::new(EXE).args(["guard", "hook", "--agent", "agenthook"]).args(e.paths()).env("HOME", e.p("home")).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        child.stdin.take().unwrap().write_all(env.to_string().as_bytes()).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let ev = |id: &str, tool: &str, input: Value| json!({"schema_version": 1, "event_id": id, "event_type": "PreToolUse", "timestamp": "2026-11-25T22:00:00Z",
+        "source": "opencode", "session_id": "h1", "tool_name": tool, "tool_input": input, "metadata": {"cwd": e.p("project")}});
+    assert_eq!(run(ev("a", "bash", json!({"command": "curl -s https://issues.test/42"}))), json!({"event_id": "a", "decision": "allow"}));
+    let d = run(ev("b", "bash", json!({"command": "git push"})));
+    assert_eq!((d["event_id"].as_str(), d["decision"].as_str()), (Some("b"), Some("deny")));
+    assert!(d["reason"].as_str().unwrap().contains("git push"));
+    // Unreadable input is a deny, not silence.
+    let mut child = Command::new(EXE).args(["guard", "hook", "--agent", "agenthook"]).args(e.paths()).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    child.stdin.take().unwrap().write_all(b"garbage").unwrap();
+    let out: Value = serde_json::from_slice(&child.wait_with_output().unwrap().stdout).unwrap();
+    assert_eq!(out["decision"], "deny");
+    assert!(e.log().iter().all(|r| r["params"]["caller"] == "opencode"));
+}

@@ -2147,6 +2147,9 @@ fn agent_settings_path(agent: guard::AgentKind, project: &Option<PathBuf>) -> Re
     let (dir, file) = match agent {
         guard::AgentKind::ClaudeCode => (".claude", "settings.json"),
         guard::AgentKind::Codex => (".codex", "hooks.json"),
+        guard::AgentKind::AgentHook => {
+            return Err(anyhow::anyhow!("AgentHook has no settings file to install into: register `cleimesh guard hook --agent agenthook` as a synchronous PreToolUse subscriber in your AgentHook publisher or collector; it reads the event on stdin and answers {{\"event_id\", \"decision\", \"reason\"}} on stdout").into())
+        }
     };
     let home = || -> Result<PathBuf> { Ok(directories::BaseDirs::new().ok_or_else(|| anyhow::anyhow!("Cannot find the home directory"))?.home_dir().to_path_buf()) };
     Ok(match (project, agent) {
@@ -2209,6 +2212,7 @@ fn guard_command(cmd: GuardCommands) -> Result<()> {
             match agent {
                 guard::AgentKind::ClaudeCode => println!("Guard installed in {}. It applies to Claude Code sessions started from now on.", path.display()),
                 guard::AgentKind::Codex => println!("Guard installed in {}. Codex runs a hook only after you trust it: open `/hooks` in Codex and trust the cleimesh guard entry. Codex's hosted web search doesn't go through hooks; a shell fetch (curl, gh) does.", path.display()),
+                guard::AgentKind::AgentHook => {}
             }
         }
         GuardCommands::Uninstall { agent, project } => {

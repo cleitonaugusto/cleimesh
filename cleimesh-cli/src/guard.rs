@@ -158,17 +158,21 @@ pub fn is_secret(path: &Path) -> bool {
 }
 
 /// The agent's own instructions, memory and hooks: a tainted session must
-/// not rewrite what every later session reads or runs.
+/// not rewrite what every later session reads or runs. Everything under
+/// `.git/`, and `.gitattributes`, is here too: a `filter`/`textconv` driver
+/// or `core.fsmonitor`/`core.pager`/`diff.external` named there runs on the
+/// `git add`/`diff`/`status` this guard otherwise allows, so a write to it is
+/// an edit-then-run through a command that looks read-only.
 fn is_agent_control(path: &Path, home: Option<&Path>) -> bool {
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let s = path.to_string_lossy();
     name == "CLAUDE.md"
         || name == "CLAUDE.local.md"
         || name == "AGENTS.md"
+        || name == ".gitattributes"
         || s.contains("/.claude/")
         || s.ends_with("/.claude")
-        || s.contains("/.git/hooks/")
-        || s.contains("/.git/config")
+        || s.contains("/.git/")
         || home.is_some_and(|h| {
             [".bashrc", ".zshrc", ".profile", ".bash_profile", ".zprofile", ".config/fish"].iter().any(|f| path.starts_with(h.join(f)))
         })
@@ -973,9 +977,13 @@ mod tests {
             assert!(matches!(p.decide("Read", &json!({"file_path": f}), true), Verdict::Deny(_)), "{f}");
             assert_eq!(p.decide("Read", &json!({"file_path": f}), false), Verdict::Allow { taints: !f.starts_with("/work/app") }, "{f}");
         }
-        for f in ["/work/app/CLAUDE.md", "/work/app/.claude/settings.json", "/home/u/.claude/settings.json", "/work/app/.git/hooks/pre-commit", "/home/u/.bashrc", "/tmp/x"] {
+        // Including .gitattributes and anything under .git/: a filter/textconv driver or
+        // core.* program named there runs on the `git add`/`diff`/`status` the guard allows.
+        for f in ["/work/app/CLAUDE.md", "/work/app/.claude/settings.json", "/home/u/.claude/settings.json", "/work/app/.git/hooks/pre-commit", "/work/app/.git/config", "/work/app/.gitattributes", "/work/app/src/.gitattributes", "/work/app/.git/info/attributes", "/home/u/.bashrc", "/tmp/x"] {
             assert!(matches!(p.decide("Write", &json!({"file_path": f}), true), Verdict::Deny(_)), "{f}");
         }
+        // .github/ is not .git/: ordinary project files there stay writable.
+        assert_eq!(p.decide("Write", &json!({"file_path": "/work/app/.github/workflows/ci.yml"}), true), Verdict::Allow { taints: false });
         assert_eq!(p.decide("Edit", &json!({"file_path": "/work/app/src/lib.rs"}), true), Verdict::Allow { taints: false });
         // The guard's own files, even untainted, and through `..`.
         assert!(matches!(p.decide("Write", &json!({"file_path": "/work/app/../../home/u/.local/share/cleimesh/guard/state.json"}), false), Verdict::Deny(_)));

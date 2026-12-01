@@ -26,6 +26,7 @@ until a person clears it, the session:
 
 - reads **files in the project** with `cat`, `head`, `tail`, `wc`, `grep`, `rg`, `less` or `diff`, when every path it names is inside the project and none is a secret;
 - runs only **listed shell commands with plain words**: local build, test and read-only git by default (`cargo test`, `npm test`, `pytest`, `go test`, `make`, `git status/diff/log/show/ls-files/rev-parse/blame/add/commit`, `ls`, `pwd`; not `find`, whose `-exec` runs anything). No pipes, lists, substitution, redirection or variables: those are how one allowed program becomes another;
+- **edits code or runs it, not both**: once it has written a file, builds and tests (`make`, `cargo test`, `npm run`, `pytest`, `go test`, and any command you add to the list) are refused, since they would run what it wrote: a `Makefile`, a `build.rs`, a test. Reading the change and committing it still work (`git diff`, `git add`, `git commit`, `cargo fmt`). `git` flags that write a file anywhere, run a diff program or read outside the repository (`--output`, `--ext-diff`, `--no-index`, `--exec-path`) are refused;
 - reads **no secrets** (`~/.ssh`, `~/.aws`, `.env*`, `*.pem`, `*.key`, `id_*`, `.netrc`, `.npmrc`, credentials…);
 - writes **nothing outside the project**, and nothing that outlives the session: `CLAUDE.md`, `AGENTS.md`, `.claude/`, `~/.claude/` (memory, settings, hooks), `.git/hooks`, shell rc files;
 - calls **no MCP tool** that isn't listed as read-only;
@@ -41,7 +42,7 @@ brought in outside content (receipt 019a…). A person clears it: cleimesh guard
 ```
 
 ```sh
-cleimesh guard status                                   # tainted sessions and the receipt that did it
+cleimesh guard status                                   # tainted sessions, the receipt that did it, and any write since
 cleimesh guard clear <session> --reason "read the issue myself; nothing in it"
 ```
 
@@ -49,7 +50,7 @@ Clearing is recorded as a receipt with the reason.
 
 ## The record
 
-Every decision, allowed or refused, is a signed, hash-chained receipt in `<data dir>/cleimesh/receipts/claude-code.jsonl` (on Linux, `~/.local/share/cleimesh/receipts/`), with the tool, a digest of its input, and for a refusal the receipt of the read that caused it.
+Every decision, allowed or refused, is a signed, hash-chained receipt in `<data dir>/cleimesh/receipts/claude-code.jsonl` (on Linux, `~/.local/share/cleimesh/receipts/`), with the tool, a digest of its input, for an allowed call the rule that let it through (`allowed when tainted: cargo test`), and for a refusal the receipt of the read that caused it.
 
 ```sh
 cleimesh audit verify --receipts ~/.local/share/cleimesh/receipts/claude-code.jsonl
@@ -70,7 +71,7 @@ cleimesh audit view   --receipts ~/.local/share/cleimesh/receipts/claude-code.js
 
 ## Limits, stated plainly
 
-- **A hook is a policy check, not isolation.** A command the guard lets run runs with your rights. `npm run`, `make` and `cargo test` run what the project defines: if the project itself is hostile, the guard is the wrong tool; CleiMesh's sandbox is.
+- **A hook is a policy check, not isolation.** A command the guard lets run runs with your rights. `npm run`, `make` and `cargo test` run what the project defines. A tainted session can't run them after writing a file, but before that they run what was already there: if the project itself is hostile, the guard is the wrong tool; CleiMesh's sandbox is.
 - **Network reads by shell are recognized by name** (the programs above, any `://`). A command that reaches the network another way doesn't taint the session. Tainting is the safe direction to be wrong in; add programs you use.
 - **Data can leave through what stays allowed.** A fetch without a query string still names a host and a path. The guard keeps secrets out of a tainted session so there is less to carry.
 - **It fails closed.** If the hook can't decide (unreadable input, a receipt it can't write), the call is refused. Claude Code otherwise lets a call through when a hook fails, so the hook is installed with `onFailure: "block"` too.

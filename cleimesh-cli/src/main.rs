@@ -2231,7 +2231,10 @@ fn guard_command(cmd: GuardCommands) -> Result<()> {
                 println!("No tainted sessions.");
             }
             for (session, step) in &state.tainted {
-                println!("{session}  tainted by receipt {step}");
+                match state.edited.get(session) {
+                    Some(edit) => println!("{session}  tainted by receipt {step}; wrote files since (receipt {edit}): builds and tests refused"),
+                    None => println!("{session}  tainted by receipt {step}"),
+                }
             }
         }
         GuardCommands::Clear { sessions, all, reason, paths } => {

@@ -58,6 +58,16 @@ pub const DEFAULT_ALLOW_WHEN_TAINTED: &[&str] = &[
     "pytest", "go test", "go build", "go vet", "make", "git status", "git diff", "git log", "git show", "git ls-files", "git rev-parse", "git blame", "git add", "git commit", "ls", "pwd",
 ];
 
+/// Entries of the list that run no code from the project. Every other entry
+/// (a build, a test run, `make`, or one the user added) runs files the agent
+/// can edit, so once a tainted session has written a file it is refused:
+/// the agent may edit code or run it, not both.
+const RUNS_NO_PROJECT_CODE: &[&str] = &["git status", "git diff", "git log", "git show", "git ls-files", "git rev-parse", "git blame", "git add", "git commit", "ls", "pwd", "cargo fmt"];
+
+/// git flags that write a file anywhere, run an external diff program or
+/// read files outside the repository: refused once tainted.
+const GIT_FLAGS_REFUSED_WHEN_TAINTED: &[&str] = &["--output", "--ext-diff", "--no-index", "--exec-path"];
+
 /// Programs that only read files: allowed once tainted when every path they
 /// are given is inside the project and none is a secret.
 const READERS: &[&str] = &["cat", "head", "tail", "wc", "grep", "rg", "less", "diff"];
@@ -265,13 +275,34 @@ pub struct Policy {
 }
 
 impl Policy {
-    fn allowed_when_tainted(&self, words: &[String]) -> bool {
+    /// The entry of the list that lets `words` run once tainted, if any.
+    fn allowed_when_tainted(&self, words: &[String]) -> Option<String> {
         // An entry is the first words of the command: "make", "cargo test", "npm run lint".
         let listed = |entry: &str| {
             let e: Vec<&str> = entry.split_whitespace().collect();
             !e.is_empty() && e.len() <= words.len() && program_name(&words[0]) == e[0] && words[1..e.len()].iter().zip(&e[1..]).all(|(w, x)| w == x)
         };
-        DEFAULT_ALLOW_WHEN_TAINTED.iter().any(|e| listed(e)) || self.config.allow_when_tainted.iter().any(|e| listed(e))
+        DEFAULT_ALLOW_WHEN_TAINTED.iter().copied().find(|e| listed(e)).or_else(|| self.config.allow_when_tainted.iter().map(String::as_str).find(|e| listed(e))).map(str::to_string)
+    }
+
+    /// Which rule let an allowed call through, for its receipt.
+    pub fn rule(&self, tool: &str, input: &Value, tainted: bool) -> String {
+        if !tainted {
+            return "untainted session".into();
+        }
+        match tool {
+            "Bash" | "PowerShell" => match plain_words(input["command"].as_str().unwrap_or("")) {
+                Some(words) => match self.allowed_when_tainted(&words) {
+                    Some(entry) => format!("allowed when tainted: {entry}"),
+                    None => format!("reader inside the project: {}", program_name(&words[0])),
+                },
+                None => "tainted".into(),
+            },
+            "Write" | "Edit" | "MultiEdit" | "NotebookEdit" | "apply_patch" => "write inside the project".into(),
+            "Read" | "Grep" | "Glob" | "NotebookRead" | "LS" => "read, no secret".into(),
+            t if t.starts_with("mcp__") => "MCP tool listed as read-only".into(),
+            _ => "tainted, no rule narrows this tool".into(),
+        }
     }
 
     /// A shell word as the path the shell would hand the program: `~` is the
@@ -289,6 +320,12 @@ impl Policy {
 
     /// The decision for one tool call, given whether the session is tainted.
     pub fn decide(&self, tool: &str, input: &Value, tainted: bool) -> Verdict {
+        self.decide_after(tool, input, tainted, false)
+    }
+
+    /// As `decide`, also given whether the session has written a file since
+    /// it was tainted: then commands that run project code are refused.
+    pub fn decide_after(&self, tool: &str, input: &Value, tainted: bool, edited: bool) -> Verdict {
         let path_of = |key: &str| input[key].as_str().map(|p| normalize(&self.project.join(p)));
         let deny = |why: String| Verdict::Deny(why);
         let after = "after this session brought in outside content";
@@ -308,7 +345,7 @@ impl Policy {
                 }
                 match plain_words(cmd) {
                     None => deny(format!("shell operators (pipes, lists, substitution, redirection, variables) {after}")),
-                    Some(words) if !self.allowed_when_tainted(&words) && READERS.contains(&program_name(&words[0])) => {
+                    Some(words) if self.allowed_when_tainted(&words).is_none() && READERS.contains(&program_name(&words[0])) => {
                         // Every argument that isn't a flag is read as a path: outside the
                         // project, or a secret, and the read is refused.
                         let bad = words.iter().skip(1).filter(|w| !w.starts_with('-')).map(|w| self.word_path(w)).find(|p| self.outside(p) || is_secret(p));
@@ -317,9 +354,16 @@ impl Policy {
                             None => Verdict::Allow { taints: false },
                         }
                     }
-                    Some(words) if !self.allowed_when_tainted(&words) => {
+                    Some(words) if self.allowed_when_tainted(&words).is_none() => {
                         deny(format!("`{}` is not on the list of commands allowed {after}", words.iter().take(2).cloned().collect::<Vec<_>>().join(" ")))
                     }
+                    Some(words) if program_name(&words[0]) == "git" && words.iter().skip(1).any(|w| GIT_FLAGS_REFUSED_WHEN_TAINTED.iter().any(|f| w == f || w.starts_with(&format!("{f}=")))) => {
+                        deny(format!("git with {} {after}: it writes a file, runs a diff program or reads outside the project", GIT_FLAGS_REFUSED_WHEN_TAINTED.join(", ")))
+                    }
+                    Some(words) if edited && !RUNS_NO_PROJECT_CODE.contains(&self.allowed_when_tainted(&words).unwrap_or_default().as_str()) => deny(format!(
+                        "`{}` runs project code, and this session has written files {after}: it may edit code or run it, not both. A person reviews the change",
+                        words.iter().take(2).cloned().collect::<Vec<_>>().join(" ")
+                    )),
                     Some(words) => {
                         let reaches_secret = words.iter().skip(1).any(|w| is_secret(&self.word_path(w)));
                         if reaches_secret {
@@ -345,7 +389,7 @@ impl Policy {
                     return deny("a patch that names no file".into());
                 }
                 for f in files {
-                    if let v @ Verdict::Deny(_) = self.decide("Write", &json!({"file_path": f}), tainted) {
+                    if let v @ Verdict::Deny(_) = self.decide_after("Write", &json!({"file_path": f}), tainted, edited) {
                         return v;
                     }
                 }
@@ -381,10 +425,18 @@ impl Policy {
     }
 }
 
-/// Tainted sessions: session id -> the receipt of the call that tainted it.
+/// Tainted sessions: session id -> the receipt of the call that tainted it;
+/// and those that wrote a file since: session id -> that write's receipt.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct State {
     pub tainted: BTreeMap<String, String>,
+    #[serde(default)]
+    pub edited: BTreeMap<String, String>,
+}
+
+/// Tools that write files.
+fn writes(tool: &str) -> bool {
+    matches!(tool, "Write" | "Edit" | "MultiEdit" | "NotebookEdit" | "apply_patch")
 }
 
 pub struct Paths {
@@ -469,11 +521,15 @@ pub fn hook(input: &HookInput, paths: &Paths) -> anyhow::Result<Verdict> {
     let own: Vec<PathBuf> = [paths.dir.clone(), paths.receipts.clone(), cleimesh_receipt::head_path(&paths.receipts), paths.identity.clone(), paths.config.clone()].iter().map(|p| normalize(p)).collect();
     let policy = Policy { project: normalize(Path::new(&input.cwd)), home, own, config };
     let tainted_by = state.tainted.get(&input.session_id).cloned();
-    let verdict = policy.decide(&input.tool_name, &input.tool_input, tainted_by.is_some());
+    let edited_by = state.edited.get(&input.session_id).cloned();
+    let verdict = policy.decide_after(&input.tool_name, &input.tool_input, tainted_by.is_some(), edited_by.is_some());
     let holder = paths.agent.holder(&input.session_id);
     let mut authority = json!({"kind": "guard", "holder": holder, "taints": matches!(verdict, Verdict::Allow { taints: true })});
     if let Some(t) = &tainted_by {
         authority["tainted_by"] = json!(t);
+    }
+    if let Some(e) = &edited_by {
+        authority["edited_by"] = json!(e);
     }
     let mut params = json!({
         "profile": GUARD_PROFILE,
@@ -490,7 +546,10 @@ pub fn hook(input: &HookInput, paths: &Paths) -> anyhow::Result<Verdict> {
         params["source"] = json!(source(&input.tool_name, &input.tool_input, &policy.project));
     }
     match &verdict {
-        Verdict::Allow { .. } => params["decision"] = json!("allowed"),
+        Verdict::Allow { .. } => {
+            params["decision"] = json!("allowed");
+            params["rule"] = json!(policy.rule(&input.tool_name, &input.tool_input, tainted_by.is_some()));
+        }
         Verdict::Deny(why) => {
             params["decision"] = json!("denied");
             params["denial"] = json!(format!("{} refused: {}{}", input.tool_name, why, tainted_by.as_ref().map(|t| format!(" (receipt {t}); a person clears it: cleimesh guard clear {}", input.session_id)).unwrap_or_default()));
@@ -502,6 +561,9 @@ pub fn hook(input: &HookInput, paths: &Paths) -> anyhow::Result<Verdict> {
     open_log(paths)?.append(e).map_err(|e| anyhow::anyhow!("receipt not written: {}", e))?;
     if matches!(verdict, Verdict::Allow { taints: true }) && tainted_by.is_none() {
         state.tainted.insert(input.session_id.clone(), step);
+        save_state(paths, &state)?;
+    } else if matches!(verdict, Verdict::Allow { .. }) && tainted_by.is_some() && edited_by.is_none() && writes(&input.tool_name) {
+        state.edited.insert(input.session_id.clone(), step);
         save_state(paths, &state)?;
     }
     Ok(match verdict {
@@ -589,6 +651,7 @@ pub fn clear(paths: &Paths, sessions: &[String], all: bool, reason: &str) -> any
     let mut log = open_log(paths)?;
     let mut cleared = Vec::new();
     for s in targets {
+        state.edited.remove(&s);
         if state.tainted.remove(&s).is_none() {
             anyhow::bail!("session {s} is not tainted (see `cleimesh guard status`)");
         }
@@ -693,6 +756,43 @@ mod tests {
         p.config.allow_when_tainted = vec!["npm run lint".into()];
         assert_eq!(p.decide("Bash", &bash("npm run lint --fix"), true), Verdict::Allow { taints: false });
         assert!(matches!(p.decide("Bash", &bash("npx something"), true), Verdict::Deny(_)));
+    }
+
+    #[test]
+    fn a_tainted_session_may_edit_code_or_run_it_not_both() {
+        let mut p = policy();
+        p.config.allow_when_tainted = vec!["npm run lint".into()];
+        // Nothing written since the taint: builds and tests run.
+        assert_eq!(p.decide_after("Bash", &bash("make"), true, false), Verdict::Allow { taints: false });
+        // A Makefile, build.rs or test the agent wrote would run: refused.
+        for c in ["make", "cargo test", "cargo build --release", "npm run build", "npm run lint", "pytest -q", "go test ./..."] {
+            assert!(matches!(p.decide_after("Bash", &bash(c), true, true), Verdict::Deny(_)), "{c}");
+        }
+        // Reading and recording the change still work.
+        for c in ["git diff", "git status", "git add -A", "git commit -m wip", "cargo fmt", "ls src", "cat src/lib.rs"] {
+            assert_eq!(p.decide_after("Bash", &bash(c), true, true), Verdict::Allow { taints: false }, "{c}");
+        }
+        // An untainted session is not narrowed.
+        assert_eq!(p.decide_after("Bash", &bash("make"), false, true), Verdict::Allow { taints: false });
+    }
+
+    #[test]
+    fn git_flags_that_write_or_run_or_read_outside_are_refused_once_tainted() {
+        let p = policy();
+        for c in ["git diff --output=/home/u/.bashrc", "git log --output /tmp/x", "git diff --ext-diff", "git diff --no-index /etc/passwd src/a", "git log --exec-path=/tmp"] {
+            assert!(matches!(p.decide("Bash", &bash(c), true), Verdict::Deny(_)), "{c}");
+        }
+        assert_eq!(p.decide("Bash", &bash("git diff --stat"), true), Verdict::Allow { taints: false });
+        assert_eq!(p.decide("Bash", &bash("git diff --output=x"), false), Verdict::Allow { taints: false });
+    }
+
+    #[test]
+    fn the_receipt_names_the_rule_that_allowed_a_call() {
+        let p = policy();
+        assert_eq!(p.rule("Bash", &bash("cargo test --workspace"), true), "allowed when tainted: cargo test");
+        assert_eq!(p.rule("Bash", &bash("cat src/lib.rs"), true), "reader inside the project: cat");
+        assert_eq!(p.rule("Edit", &json!({"file_path": "src/lib.rs"}), true), "write inside the project");
+        assert_eq!(p.rule("Bash", &bash("curl x.test"), false), "untainted session");
     }
 
     #[test]

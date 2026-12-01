@@ -410,7 +410,7 @@ pub struct Wrapped {
 
 impl Wrapper {
     pub async fn new(
-        node: CleiMeshNode,
+        mut node: CleiMeshNode,
         backends: Vec<Wrapped>,
         credentials: Option<(Vec<Vec<String>>, aat::SigningKey)>,
         approvals: Option<Approvals>,
@@ -432,6 +432,8 @@ impl Wrapper {
                              review it and run `cleimesh mcp add {}` again to accept it",
                             tool.name, backend.name, &now[..12], backend.name
                         );
+                        // Withheld either way; a receipt that can't be written stops the wrapper.
+                        node.record_withheld(&tool.name, &backend.server_sha256, pins.get(tool.name.as_ref()).map(String::as_str), &now)?;
                         continue;
                     }
                 }

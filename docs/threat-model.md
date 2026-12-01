@@ -151,7 +151,9 @@ granted directory, file names never. Tests: `cleimesh-p2p/tests/report.rs`,
   wrote them. The token limits which tools and arguments get through, not
   what their descriptions tell the model. `cleimesh mcp add` pins each
   granted tool's definition, and the wrapper stops offering a tool whose
-  definition changed since (a "rug pull") until a human adds it again. At
+  definition changed since (a "rug pull") until a human adds it again; the
+  withholding is a signed receipt naming the approved and the current
+  definition digests. At
   `mcp add`, a definition carrying invisible or formatting characters
   (zero-width, bidi controls, Unicode tag characters) anywhere, parameter
   descriptions included, is refused: they hide text from whoever approves

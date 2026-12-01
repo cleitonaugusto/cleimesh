@@ -148,6 +148,10 @@ pub const DECISION_ACTION_ID: &str = "cleimesh.tool_call";
 /// `action_id` of a human clearing a holder's taint (C6).
 pub const TAINT_CLEARED_ACTION_ID: &str = "cleimesh.taint_cleared";
 
+/// `action_id` of a tool withheld from the agent because its definition no
+/// longer matches the one approved (pinned) when its server was added.
+pub const WITHHELD_ACTION_ID: &str = "cleimesh.tool_withheld";
+
 /// `action_id` of the receipt of what an allowed call did.
 pub const RESULT_ACTION_ID: &str = "cleimesh.tool_result";
 /// `action_id` of a person settling a result whose outcome was unknown
@@ -501,6 +505,21 @@ pub fn unsettled(log: &[u8]) -> Vec<String> {
         }
     }
     open
+}
+
+/// Receipt of a tool kept from the agent: its definition, as the server lists
+/// it now, is not the one approved. Both digests are recorded, so an auditor
+/// sees which bytes were approved and which were refused.
+pub(crate) fn withheld(tool: &str, server_sha256: &str, approved_sha256: Option<&str>, offered_sha256: &str) -> Entry {
+    let params = json!({
+        "profile": PROFILE,
+        "tool": tool,
+        "server_sha256": server_sha256,
+        "approved_definition_sha256": approved_sha256,
+        "tool_definition_sha256": offered_sha256,
+        "reason": "tool definition changed since it was approved",
+    });
+    entry(WITHHELD_ACTION_ID, params, false)
 }
 
 /// Receipt of a human clearing `holder`'s taint (C6).

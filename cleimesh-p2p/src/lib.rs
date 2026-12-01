@@ -972,6 +972,16 @@ impl CleiMeshNode {
         Ok(())
     }
 
+    /// Records that `tool` was withheld from the agent because its definition
+    /// changed since it was approved. Errors if the receipt can't be written;
+    /// the tool stays withheld either way.
+    pub fn record_withheld(&mut self, tool: &str, server_sha256: &str, approved_sha256: Option<&str>, offered_sha256: &str) -> std::result::Result<(), String> {
+        match self.receipts.as_mut() {
+            Some(log) => log.append(receipts::withheld(tool, server_sha256, approved_sha256, offered_sha256)).map(|_| ()).map_err(|e| format!("withholding not recorded: {}", e)),
+            None => Ok(()),
+        }
+    }
+
     /// A human decision that `holder` (JWK thumbprint URI) may use
     /// clean-only tools again, recorded as a receipt. Errors if the receipt
     /// can't be written: an unrecorded clearing must not take effect.

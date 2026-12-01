@@ -29,7 +29,7 @@ pub fn event(r: &Receipt, log_verified: bool) -> Value {
         ("taint_clear".to_string(), Kind::Admin)
     } else if r.action_id == "cleimesh.tool_result" {
         (tool.clone(), Kind::Result)
-    } else if p["decision"].as_str() == Some("denied") {
+    } else if p["decision"].as_str() == Some("denied") || r.action_id == cleimesh_p2p::receipts::WITHHELD_ACTION_ID {
         (tool.clone(), Kind::Denied)
     } else {
         (tool.clone(), Kind::Allowed)
@@ -176,5 +176,13 @@ mod tests {
         assert_eq!(cleared["api"]["operation"], "taint_clear");
         assert_eq!(cleared["actor"]["user"]["uid"], "h");
         assert_eq!(cleared["unmapped"]["cleimesh"]["log_verified"], false);
+    }
+
+    #[test]
+    fn a_withheld_tool_is_blocked_not_allowed() {
+        let e = event(&receipt(cleimesh_p2p::receipts::WITHHELD_ACTION_ID, json!({"tool": "echo", "reason": "tool definition changed since it was approved"}), false), true);
+        assert_eq!(e["action"], "Denied");
+        assert_eq!(e["disposition"], "Blocked");
+        assert_eq!(e["api"]["operation"], "echo");
     }
 }

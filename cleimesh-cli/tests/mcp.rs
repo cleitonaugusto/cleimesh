@@ -581,6 +581,15 @@ async fn a_tool_whose_definition_changed_since_mcp_add_is_not_offered() {
     let mut said = String::new();
     tokio::io::AsyncReadExt::read_to_string(&mut stderr.unwrap(), &mut said).await.unwrap();
     assert!(said.contains("echo of srv changed since it was added"), "{said}");
+    // The withholding is a signed receipt too, naming both definitions.
+    let withheld: Vec<Value> = log.lines().map(|l| serde_json::from_str::<Value>(l).unwrap()).filter(|r| r["action_id"] == "cleimesh.tool_withheld").collect();
+    assert_eq!(withheld.len(), 1);
+    let w = &withheld[0]["params"];
+    assert_eq!((w["tool"].as_str(), withheld[0]["success"].as_bool()), (Some("echo"), Some(false)));
+    assert_eq!(w["approved_definition_sha256"], json!("0".repeat(64)));
+    assert_eq!(w["tool_definition_sha256"].as_str().unwrap().len(), 64);
+    assert_ne!(w["tool_definition_sha256"], w["approved_definition_sha256"]);
+    assert_eq!(w["server_sha256"], allowed.last().unwrap()["params"]["sandbox"]["server_sha256"]);
 }
 
 #[tokio::test]

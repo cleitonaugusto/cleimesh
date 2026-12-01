@@ -2298,6 +2298,9 @@ fn describe_receipt(r: &cleimesh_receipt::Receipt) -> String {
         let holder = field(&p["holder"]).replace("urn:ietf:params:oauth:jwk-thumbprint:sha-256:", "");
         return format!("{} [{}] CLEARED  {:<14} holder={} {}", when, id, "taint", head(&holder), field(&p["reason"]));
     }
+    if r.action_id == cleimesh_p2p::receipts::WITHHELD_ACTION_ID {
+        return format!("{} [{}] WITHHELD {:<14} definition changed since approved (now {})", when, id, field(&p["tool"]), head(&field(&p["tool_definition_sha256"])));
+    }
     if r.action_id == "cleimesh.tool_result" {
         let outcome = if r.success { "succeeded" } else { "FAILED" };
         return format!("{} [{}] result   {:<14} {} (decision {})", when, id, field(&p["tool"]), outcome, tail(&field(&p["decision_step"])));

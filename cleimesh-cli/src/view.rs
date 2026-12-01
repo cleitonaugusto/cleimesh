@@ -8,7 +8,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use cleimesh_p2p::receipts::{DECISION_ACTION_ID, RESULT_ACTION_ID, SETTLED_ACTION_ID, TAINT_CLEARED_ACTION_ID};
+use cleimesh_p2p::receipts::{DECISION_ACTION_ID, RESULT_ACTION_ID, SETTLED_ACTION_ID, TAINT_CLEARED_ACTION_ID, WITHHELD_ACTION_ID};
 use cleimesh_receipt::{Failure, Receipt, PRUNE_ACTION_ID};
 use serde_json::Value;
 
@@ -273,6 +273,14 @@ pub fn render(lines: &[String], source: &str, verification: &Verification, gener
             row.title = "taint cleared".into();
             row.badge = ("cleared", "CLEARED BY A PERSON");
             row.text = format!("Agent {} may use its actions again. Reason: {}", escape(&short_agent(&s(&p["holder"]))), escape(&s(&p["reason"])));
+        } else if r.action_id == WITHHELD_ACTION_ID {
+            row.title = s(&p["tool"]);
+            row.badge = ("refused", "WITHHELD");
+            row.text = format!(
+                "Not offered to the agent: its definition changed since it was approved (approved sha256 {}, now {}).",
+                escape(&s(&p["approved_definition_sha256"])),
+                escape(&s(&p["tool_definition_sha256"]))
+            );
         } else if r.action_id == PRUNE_ACTION_ID {
             row.title = "retention".into();
             row.badge = ("info", "PRUNED");

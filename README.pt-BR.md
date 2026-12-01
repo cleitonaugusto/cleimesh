@@ -328,6 +328,16 @@ A lista completa, com o que sustenta cada proteção e o teste que a confere, es
 
 Os princípios por trás disso, cada um com os testes que o garantem: [Os Dez Mandamentos do Agente Sob Controle](docs/mandamentos.md).
 
+## Para equipes
+
+O núcleo aberto recusa: depois que um agente leu conteúdo não confiável, as ações que poderiam vazar ou causar dano são barradas, e cada decisão vira um recibo assinado. Equipes com muitos agentes costumam precisar do passo seguinte, e é isso que o **CleiMesh Enterprise**, a edição comercial construída sobre o mesmo núcleo, entrega:
+
+- **Uma pessoa aprova a ação exata.** Em vez de um agente travado, quem revisa vê a chamada precisa (ferramenta, argumentos, destino) e aprova aquela chamada, uma vez, registrada.
+- **Relatórios de auditoria** a partir dos recibos, no formato que o auditor pede (LGPD, registro e supervisão humana do AI Act europeu), com exportação para SIEM/OpenTelemetry.
+- **Coleta da frota.** Recibos de cada máquina de desenvolvedor e de cada host de agente, coletados e conferidos de forma central, com detecção de adulteração, reversão e troca de chave.
+
+Estou conduzindo poucos pilotos com equipes que colocam agentes de código ou agentes ligados a MCP diante de dados reais. Se for o seu caso, escreva para augusto.cleiton@gmail.com ou abra uma [Discussion](https://github.com/cleitonaugusto/cleimesh/discussions).
+
 ## O livro
 
 [![Agentes de IA na jaula](docs/assets/book-cover-pt.png)](https://leanpub.com/agentes-de-ia-na-jaula)

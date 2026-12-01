@@ -377,6 +377,16 @@ Every command in it runs against the `cleimesh` binary before each edition, and 
 
 The free sample shows the cover and the full table of contents. There is no publisher behind it, so if it helps you, an honest review goes a long way.
 
+## For teams
+
+The open-source core refuses: once an agent has read untrusted content, actions that could leak or damage are blocked, and every decision is a signed receipt. Teams running many agents usually need the next step, and that is **CleiMesh Enterprise**, the commercial edition built on the same core:
+
+- **A person approves the exact action.** Instead of a blocked agent, a reviewer sees the precise call (tool, arguments, destination) and approves that one call, once, on the record.
+- **Audit reports** from the receipts, mapped to what an auditor asks for (LGPD, EU AI Act record-keeping and human oversight), with SIEM/OpenTelemetry export.
+- **Fleet collection.** Receipts from every developer machine and agent host, collected and checked centrally, with tampering, rollback and key changes detected.
+
+I'm running a small number of pilots with teams that put coding agents or MCP-connected agents in front of real data. If that's you, write to augusto.cleiton@gmail.com or open a [Discussion](https://github.com/cleitonaugusto/cleimesh/discussions).
+
 ## Support and security reviews
 
 CleiMesh is built by one person. If it saves you work, [GitHub Sponsors](https://github.com/sponsors/cleitonaugusto) keeps it going.

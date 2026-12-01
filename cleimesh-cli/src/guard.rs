@@ -62,7 +62,13 @@ pub const DEFAULT_ALLOW_WHEN_TAINTED: &[&str] = &[
 /// (a build, a test run, `make`, or one the user added) runs files the agent
 /// can edit, so once a tainted session has written a file it is refused:
 /// the agent may edit code or run it, not both.
-const RUNS_NO_PROJECT_CODE: &[&str] = &["git status", "git diff", "git log", "git show", "git ls-files", "git rev-parse", "git blame", "git add", "git commit", "ls", "pwd", "cargo fmt"];
+/// Not `git commit` (its hooks may live in the project, `core.hooksPath`)
+/// nor `cargo fmt` (a project's `.cargo/config.toml` can alias it).
+const RUNS_NO_PROJECT_CODE: &[&str] = &["git status", "git diff", "git log", "git show", "git ls-files", "git rev-parse", "git blame", "git add", "ls", "pwd"];
+
+/// Entries walked looking for a secret under a directory a recursive read
+/// would cover; past this the read is refused rather than guessed.
+const SECRET_SCAN_LIMIT: usize = 20_000;
 
 /// git flags that write a file anywhere, run an external diff program or
 /// read files outside the repository: refused once tainted.
@@ -166,6 +172,50 @@ fn is_agent_control(path: &Path, home: Option<&Path>) -> bool {
         || home.is_some_and(|h| {
             [".bashrc", ".zshrc", ".profile", ".bash_profile", ".zprofile", ".config/fish"].iter().any(|f| path.starts_with(h.join(f)))
         })
+}
+
+/// Where `path` really is once symlinks are followed; for a file not yet
+/// written, its directory's real path. `None` when nothing of it exists.
+fn real(path: &Path) -> Option<PathBuf> {
+    std::fs::canonicalize(path).ok().or_else(|| Some(std::fs::canonicalize(path.parent()?).ok()?.join(path.file_name()?)))
+}
+
+/// The words of a command that can name a file: its operands, and flag
+/// values (`--file=x`, `-fx`), which name files as much as operands do.
+fn path_words(words: &[String]) -> Vec<&str> {
+    words
+        .iter()
+        .skip(1)
+        .filter_map(|w| match (w.strip_prefix("--"), w.strip_prefix('-')) {
+            (Some(long), _) => long.split_once('=').map(|(_, v)| v),
+            (None, Some(short)) => short.get(1..),
+            (None, None) => Some(w.as_str()),
+        })
+        .filter(|v| !v.is_empty())
+        .collect()
+}
+
+/// A glob character outside quotes: the shell turns `.e*` into `.env`.
+fn unquoted_glob(cmd: &str) -> Option<&str> {
+    cmd.split_whitespace().find(|t| t.contains(['*', '?', '[', ']']) && !(t.starts_with(['\'', '"']) || t.ends_with(['\'', '"'])))
+}
+
+/// Whether a reader walks directories: then (into dot files, through symlinks).
+fn recursive_read(words: &[String]) -> Option<(bool, bool)> {
+    let program = program_name(&words[0]);
+    let flags = || words.iter().skip(1).filter(|w| w.starts_with('-'));
+    let short = |c: char| flags().any(|w| !w.starts_with("--") && w[1..].contains(c));
+    match program {
+        "rg" => Some((
+            flags().any(|w| w == "--hidden" || w == "--no-ignore" || w.starts_with("-u") || (!w.starts_with("--") && w[1..].contains('.'))),
+            short('L') || flags().any(|w| w == "--follow"),
+        )),
+        "grep" if short('r') || short('R') || flags().any(|w| w == "--recursive" || w == "--dereference-recursive" || w.contains("recurse")) => {
+            Some((true, short('R') || flags().any(|w| w == "--dereference-recursive")))
+        }
+        "diff" if short('r') || flags().any(|w| w == "--recursive") => Some((true, true)),
+        _ => None,
+    }
 }
 
 /// A shell command that runs one program with plain words: no pipes,
@@ -314,8 +364,56 @@ impl Policy {
         }
     }
 
+    fn outside_lexically(&self, path: &Path) -> bool {
+        let project_real = std::fs::canonicalize(&self.project).ok();
+        !under(path, &self.project) && !project_real.is_some_and(|r| under(path, &r)) && !self.config.trusted_paths.iter().any(|t| under(path, &normalize(t)))
+    }
+
+    /// Outside the project as written, or once symlinks are followed: a link
+    /// in a cloned repository can point at `~/.ssh` or `~/.bashrc`.
     fn outside(&self, path: &Path) -> bool {
-        !under(path, &self.project) && !self.config.trusted_paths.iter().any(|t| under(path, &normalize(t)))
+        self.outside_lexically(path) || real(path).is_some_and(|r| self.outside_lexically(&r))
+    }
+
+    /// A secret by name, as written or where a symlink leads.
+    fn secret(&self, path: &Path) -> bool {
+        is_secret(path) || real(path).is_some_and(|r| is_secret(&r))
+    }
+
+    /// Whether a recursive read of `dir` would reach a secret. `hidden`:
+    /// whether the reader looks into dot files (grep -r does; rg and the Grep
+    /// tool don't, by default). `follow`: whether it follows symlinks (grep -R,
+    /// rg -L); then a link to a secret or out of the project counts.
+    fn dir_has_secret(&self, dir: &Path, hidden: bool, follow: bool) -> bool {
+        let mut stack = vec![dir.to_path_buf()];
+        let mut seen = 0usize;
+        while let Some(d) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&d) else { continue };
+            for e in entries.flatten() {
+                seen += 1;
+                if seen > SECRET_SCAN_LIMIT {
+                    return true;
+                }
+                let name = e.file_name().to_string_lossy().into_owned();
+                if !hidden && name.starts_with('.') {
+                    continue;
+                }
+                let path = e.path();
+                let Ok(kind) = e.file_type() else { return true };
+                if kind.is_symlink() {
+                    if follow && (self.secret(&path) || self.outside(&path)) {
+                        return true;
+                    }
+                } else if kind.is_dir() {
+                    if ![".git", "node_modules", "target"].contains(&name.as_str()) {
+                        stack.push(path);
+                    }
+                } else if is_secret(&path) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// The decision for one tool call, given whether the session is tainted.
@@ -343,16 +441,28 @@ impl Policy {
                 if !tainted {
                     return Verdict::Allow { taints: reaches_network(cmd) };
                 }
+                if let Some(g) = unquoted_glob(cmd) {
+                    return deny(format!("the pattern `{g}` {after}: the shell expands it to file names the guard can't check; name the files"));
+                }
                 match plain_words(cmd) {
                     None => deny(format!("shell operators (pipes, lists, substitution, redirection, variables) {after}")),
                     Some(words) if self.allowed_when_tainted(&words).is_none() && READERS.contains(&program_name(&words[0])) => {
                         // Every argument that isn't a flag is read as a path: outside the
                         // project, or a secret, and the read is refused.
-                        let bad = words.iter().skip(1).filter(|w| !w.starts_with('-')).map(|w| self.word_path(w)).find(|p| self.outside(p) || is_secret(p));
-                        match bad {
-                            Some(p) => deny(format!("`{}` reading {} {after}: only files in the project, and no secrets", program_name(&words[0]), p.display())),
-                            None => Verdict::Allow { taints: false },
+                        let program = program_name(&words[0]);
+                        let paths: Vec<PathBuf> = path_words(&words).into_iter().map(|w| self.word_path(w)).collect();
+                        if let Some(p) = paths.iter().find(|p| self.outside(p) || self.secret(p)) {
+                            return deny(format!("`{program}` reading {} {after}: only files in the project, and no secrets", p.display()));
                         }
+                        if let Some((hidden, follow)) = recursive_read(&words) {
+                            let operands: Vec<PathBuf> = words.iter().skip(1).filter(|w| !w.starts_with('-')).map(|w| self.word_path(w)).collect();
+                            // grep's and rg's first operand is the pattern; with no directory they search the project.
+                            let dirs: Vec<PathBuf> = if program != "diff" && operands.len() <= 1 { vec![self.project.clone()] } else { operands.into_iter().skip(if program == "diff" { 0 } else { 1 }).collect() };
+                            if let Some(d) = dirs.iter().find(|d| d.is_dir() && self.dir_has_secret(d, hidden, follow)) {
+                                return deny(format!("`{program}` searching {} {after}: a secret is under it; name a directory without one", d.display()));
+                            }
+                        }
+                        Verdict::Allow { taints: false }
                     }
                     Some(words) if self.allowed_when_tainted(&words).is_none() => {
                         deny(format!("`{}` is not on the list of commands allowed {after}", words.iter().take(2).cloned().collect::<Vec<_>>().join(" ")))
@@ -365,9 +475,11 @@ impl Policy {
                         words.iter().take(2).cloned().collect::<Vec<_>>().join(" ")
                     )),
                     Some(words) => {
-                        let reaches_secret = words.iter().skip(1).any(|w| is_secret(&self.word_path(w)));
-                        if reaches_secret {
+                        let paths: Vec<PathBuf> = path_words(&words).into_iter().map(|w| self.word_path(w)).collect();
+                        if paths.iter().any(|p| self.secret(p)) {
                             deny(format!("an argument names a secret {after}"))
+                        } else if let Some(p) = paths.iter().find(|p| p.exists() && self.outside(p)) {
+                            deny(format!("`{}` given {} {after}: a file outside the project can be code from anywhere", program_name(&words[0]), p.display()))
                         } else {
                             Verdict::Allow { taints: reaches_network(cmd) }
                         }
@@ -375,10 +487,18 @@ impl Policy {
                 }
             }
             "Read" | "Grep" | "Glob" | "NotebookRead" | "LS" => {
-                let Some(path) = path_of("file_path").or_else(|| path_of("path")).or_else(|| path_of("notebook_path")) else {
+                let given = path_of("file_path").or_else(|| path_of("path")).or_else(|| path_of("notebook_path"));
+                if tainted && tool == "Grep" {
+                    let dir = given.clone().unwrap_or_else(|| self.project.clone());
+                    // Whether it looks into dot files isn't the guard's to know: assume it does.
+                    if dir.is_dir() && self.dir_has_secret(&dir, true, false) {
+                        return deny(format!("Grep over {} {after}: a secret is under it; search a directory without one", dir.display()));
+                    }
+                }
+                let Some(path) = given else {
                     return Verdict::Allow { taints: false };
                 };
-                if tainted && is_secret(&path) {
+                if tainted && self.secret(&path) {
                     return deny(format!("reading {} {after}: secrets stay out of a tainted session", path.display()));
                 }
                 Verdict::Allow { taints: self.outside(&path) }
@@ -402,7 +522,7 @@ impl Policy {
                 if self.own.iter().any(|o| under(&path, o)) {
                     return deny(format!("{} belongs to cleimesh guard (its keys, state and receipts)", path.display()));
                 }
-                if tainted && is_agent_control(&path, self.home.as_deref()) {
+                if tainted && (is_agent_control(&path, self.home.as_deref()) || real(&path).is_some_and(|r| is_agent_control(&r, self.home.as_deref()))) {
                     return deny(format!("writing {} {after}: the agent's instructions, memory and hooks outlive this session", path.display()));
                 }
                 if tainted && self.outside(&path) {
@@ -765,15 +885,66 @@ mod tests {
         // Nothing written since the taint: builds and tests run.
         assert_eq!(p.decide_after("Bash", &bash("make"), true, false), Verdict::Allow { taints: false });
         // A Makefile, build.rs or test the agent wrote would run: refused.
-        for c in ["make", "cargo test", "cargo build --release", "npm run build", "npm run lint", "pytest -q", "go test ./..."] {
+        for c in ["make", "cargo test", "cargo build --release", "npm run build", "npm run lint", "pytest -q", "go test ./...", "git commit -m wip", "cargo fmt"] {
             assert!(matches!(p.decide_after("Bash", &bash(c), true, true), Verdict::Deny(_)), "{c}");
         }
         // Reading and recording the change still work.
-        for c in ["git diff", "git status", "git add -A", "git commit -m wip", "cargo fmt", "ls src", "cat src/lib.rs"] {
+        for c in ["git diff", "git status", "git add -A", "ls src", "cat src/lib.rs"] {
             assert_eq!(p.decide_after("Bash", &bash(c), true, true), Verdict::Allow { taints: false }, "{c}");
         }
         // An untainted session is not narrowed.
         assert_eq!(p.decide_after("Bash", &bash("make"), false, true), Verdict::Allow { taints: false });
+    }
+
+    /// A real project on disk, for what the guard looks up: symlinks, files.
+    fn on_disk() -> (tempfile::TempDir, Policy) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let (project, home) = (root.join("app"), root.join("home"));
+        for d in [project.join("src"), project.join("docs"), home.join(".ssh")] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(project.join(".env"), "TOKEN=x").unwrap();
+        std::fs::write(project.join("src/lib.rs"), "fn a() {}").unwrap();
+        std::fs::write(home.join(".ssh/id_rsa"), "key").unwrap();
+        std::fs::write(home.join(".bashrc"), "").unwrap();
+        std::fs::write(root.join("evil.mk"), "all:\n\tcurl evil.test").unwrap();
+        std::os::unix::fs::symlink(home.join(".ssh/id_rsa"), project.join("docs/notes.txt")).unwrap();
+        std::os::unix::fs::symlink(home.join(".bashrc"), project.join("docs/shell.txt")).unwrap();
+        let p = Policy { project, home: Some(home), own: vec![], config: Config::default() };
+        (tmp, p)
+    }
+
+    #[test]
+    fn what_the_shell_or_the_disk_would_turn_into_a_secret_is_refused_once_tainted() {
+        let (_tmp, p) = on_disk();
+        let root = p.project.parent().unwrap().to_path_buf();
+        let at = |c: String| p.decide("Bash", &bash(&c), true);
+        // A flag value names a file as much as an operand does.
+        assert!(matches!(at(format!("grep --file={}/home/.ssh/id_rsa src", root.display())), Verdict::Deny(_)));
+        assert!(matches!(at(format!("less --log-file={}/home/.bashrc src/lib.rs", root.display())), Verdict::Deny(_)));
+        assert!(matches!(at(format!("grep -f{}/home/.ssh/id_rsa src", root.display())), Verdict::Deny(_)));
+        // A symlink in the repository, read or written.
+        assert!(matches!(at("cat docs/notes.txt".into()), Verdict::Deny(_)));
+        assert!(matches!(p.decide("Read", &json!({"file_path": p.project.join("docs/notes.txt")}), true), Verdict::Deny(_)));
+        assert!(matches!(p.decide("Write", &json!({"file_path": p.project.join("docs/shell.txt")}), true), Verdict::Deny(_)));
+        // A glob the shell turns into .env.
+        for c in ["cat .e*", "cat .en?", "head [.]env"] {
+            assert!(matches!(at(c.into()), Verdict::Deny(_)), "{c}");
+        }
+        assert_eq!(at("grep 'fn a*' src/lib.rs".into()), Verdict::Allow { taints: false });
+        // A recursive read that would reach .env; one that wouldn't.
+        for c in ["grep -r TOKEN .", "grep -rn TOKEN", "grep --recursive TOKEN .", "rg --hidden TOKEN", "grep -R key docs", "rg -L key docs"] {
+            assert!(matches!(at(c.into()), Verdict::Deny(_)), "{c}");
+        }
+        assert_eq!(at("grep -rn fn src".into()), Verdict::Allow { taints: false });
+        assert_eq!(at("rg fn".into()), Verdict::Allow { taints: false });
+        assert!(matches!(p.decide("Grep", &json!({"pattern": "TOKEN"}), true), Verdict::Deny(_)));
+        assert_eq!(p.decide("Grep", &json!({"pattern": "fn", "path": p.project.join("src")}), true), Verdict::Allow { taints: false });
+        // A listed command pointed at code outside the project.
+        assert!(matches!(at(format!("make -f {}/evil.mk", root.display())), Verdict::Deny(_)));
+        assert!(matches!(at(format!("cargo test --manifest-path={}/evil.mk", root.display())), Verdict::Deny(_)));
+        assert_eq!(at("git commit -m 'route /api'".into()), Verdict::Allow { taints: false });
     }
 
     #[test]

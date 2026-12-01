@@ -100,3 +100,56 @@ pub fn check_head(log: &[u8], head: &Head) -> Result<HeadStatus> {
     }
     Ok(if have == head.lines { HeadStatus::Matches } else { HeadStatus::Behind(have - head.lines) })
 }
+
+/// Prefix of the signed bytes of a draft head assertion (-01).
+const ASSERTION_DOMAIN: &str = "agent-receipt-head-v1:";
+
+/// The head assertion of draft-sahu-agent-action-receipts-01: the same idea
+/// as [`Head`], in the draft's own form, so a head anchored by another
+/// implementation can be checked against a log here.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct HeadAssertion {
+    /// SHA-256 of the first line: which log this is.
+    pub chain_id: String,
+    pub count: u64,
+    /// SHA-256 of the last line.
+    pub head_hash: String,
+    pub asserted_ts_ms: u64,
+    pub public_key: String,
+    pub signature: String,
+}
+
+impl HeadAssertion {
+    pub fn parse(json: &str) -> Result<HeadAssertion> {
+        let a: HeadAssertion = serde_json::from_str(json).map_err(|e| err(format!("invalid head assertion: {}", e)))?;
+        if a.count == 0 || decode_hex(&a.chain_id, 32).is_none() || decode_hex(&a.head_hash, 32).is_none() {
+            return Err(err("invalid head assertion: count is 0 or a digest is not 64 lowercase hex characters"));
+        }
+        Ok(a)
+    }
+
+    /// Checks the signature and that `anchor` made it.
+    pub fn verify(&self, anchor: &VerifyingKey) -> Result<()> {
+        let key: [u8; 32] = decode_hex(&self.public_key, 32).ok_or_else(|| err("head assertion public_key is not 64 lowercase hex characters"))?.try_into().unwrap();
+        if key != *anchor.as_bytes() {
+            return Err(err("head assertion signed by another key"));
+        }
+        let sig: [u8; 64] = decode_hex(&self.signature, 64).ok_or_else(|| err("head assertion signature is not 128 lowercase hex characters"))?.try_into().unwrap();
+        let payload = format!(
+            "{}{{\"chain_id\":\"{}\",\"count\":{},\"head_hash\":\"{}\",\"asserted_ts_ms\":{}}}",
+            ASSERTION_DOMAIN, self.chain_id, self.count, self.head_hash, self.asserted_ts_ms
+        );
+        anchor.verify(payload.as_bytes(), &Signature::from_bytes(&sig)).map_err(|_| err("head assertion signature does not verify"))
+    }
+
+    /// Whether `log` is exactly the log this (verified) assertion covers:
+    /// same first line, same number of lines, same last line.
+    pub fn matches(&self, log: &[u8]) -> bool {
+        let body = log.strip_suffix(b"\n").unwrap_or(log);
+        let lines: Vec<&[u8]> = if log.is_empty() { Vec::new() } else { body.split(|b| *b == b'\n').collect() };
+        match (lines.first(), lines.last()) {
+            (Some(first), Some(last)) => sha256_hex(first) == self.chain_id && lines.len() as u64 == self.count && sha256_hex(last) == self.head_hash,
+            _ => false,
+        }
+    }
+}

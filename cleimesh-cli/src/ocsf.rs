@@ -124,6 +124,7 @@ mod tests {
             params,
             success,
             ts_ms: 1_791_941_891_111,
+            seq: None,
             actor: None,
             prev_hash: Some("abc".into()),
             public_key: "0a7f".into(),

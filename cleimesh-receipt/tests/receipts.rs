@@ -216,3 +216,57 @@ fn failed_write_leaves_the_log_refusing_appends() {
     assert!(log.append(entry(2)).unwrap_err().0.contains("damaged"));
     assert!(verify_log(&lines.lock().unwrap(), &test_key().verifying_key()).ok());
 }
+
+/// Signs `entries` as one chain, each with the given `seq` (the -01 profile).
+fn chain_with_seq(entries: Vec<(Entry, Option<u64>)>) -> Vec<u8> {
+    let key = test_key();
+    let (mut out, mut prev) = (Vec::new(), None);
+    for (e, seq) in entries {
+        let mut r = sign(&key, e, prev.clone()).unwrap();
+        r.seq = seq;
+        r.signature = hex(&ed25519_dalek::Signer::sign(&key, &r.canonical().unwrap()).to_bytes());
+        let line = r.to_line().unwrap();
+        prev = Some(sha256_hex(line.as_bytes()));
+        out.extend_from_slice(line.as_bytes());
+        out.push(b'\n');
+    }
+    out
+}
+
+#[test]
+fn a_repeated_step_id_is_pointed_out_with_an_intact_chain() {
+    let log = chain_with_seq(vec![(entry(0), None), (entry(1), None), (entry(0), None)]);
+    let report = verify_log(&log, &test_key().verifying_key());
+    assert_eq!(failures(&report), vec![3]);
+    assert!(report.failures[0].reason.contains("step_id repeats line 1"));
+}
+
+#[test]
+fn seq_is_signed_and_its_gaps_and_repeats_are_pointed_out() {
+    let anchor = test_key().verifying_key();
+    let numbered = |seqs: [u64; 3]| chain_with_seq((0..3).map(|n| (entry(n), Some(seqs[n as usize]))).collect());
+    assert!(verify_log(&numbered([0, 1, 2]), &anchor).ok());
+    assert!(String::from_utf8(numbered([0, 1, 2])).unwrap().contains(r#""ts_ms":1800000000000,"seq":0,"#));
+    let gap = verify_log(&numbered([0, 1, 3]), &anchor);
+    assert_eq!((failures(&gap), gap.failures[0].reason.starts_with("seq gap")), (vec![3], true));
+    let repeat = verify_log(&numbered([0, 1, 1]), &anchor);
+    assert_eq!((failures(&repeat), repeat.failures[0].reason.starts_with("seq repeat")), (vec![3], true));
+    assert_eq!(failures(&verify_log(&numbered([1, 2, 3]), &anchor)), vec![1]);
+}
+
+#[test]
+fn a_draft_head_assertion_catches_a_cut_head() {
+    let key = test_key();
+    let log = chain_with_seq((0..3).map(|n| (entry(n), None)).collect());
+    let lines: Vec<&[u8]> = log.strip_suffix(b"\n").unwrap().split(|b| *b == b'\n').collect();
+    let (chain_id, head) = (sha256_hex(lines[0]), sha256_hex(lines[2]));
+    let payload = format!(r#"agent-receipt-head-v1:{{"chain_id":"{chain_id}","count":3,"head_hash":"{head}","asserted_ts_ms":7}}"#);
+    let sig = hex(&ed25519_dalek::Signer::sign(&key, payload.as_bytes()).to_bytes());
+    let json = format!(r#"{{"chain_id":"{chain_id}","count":3,"head_hash":"{head}","asserted_ts_ms":7,"public_key":"{}","signature":"{sig}"}}"#, hex(key.verifying_key().as_bytes()));
+    let assertion = HeadAssertion::parse(&json).unwrap();
+    assertion.verify(&key.verifying_key()).unwrap();
+    assert!(assertion.matches(&log));
+    let cut = [lines[0], b"\n", lines[1], b"\n"].concat();
+    assert!(!assertion.matches(&cut));
+    assert!(HeadAssertion::parse(&json.replace(r#""count":3"#, r#""count":4"#)).unwrap().verify(&key.verifying_key()).is_err());
+}

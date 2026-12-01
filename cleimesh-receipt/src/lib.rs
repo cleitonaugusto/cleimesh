@@ -14,7 +14,7 @@
 mod head;
 mod prune;
 mod translog;
-pub use head::{check_head, head_path, Head, HeadStatus};
+pub use head::{check_head, head_path, Head, HeadAssertion, HeadStatus};
 pub use prune::{prune, PruneSummary, PRUNE_ACTION_ID};
 pub use translog::{
     consistency_proof, inclusion_proof, leaf_hash, leaves_from_log, merkle_root, prove,
@@ -58,6 +58,9 @@ pub struct Receipt {
     pub params: Value,
     pub success: bool,
     pub ts_ms: u64,
+    /// Optional per-chain position (the -01 `seq` profile): 0 on the first
+    /// line, then one more on each. Signed, between `ts_ms` and `actor`.
+    pub seq: Option<u64>,
     pub actor: Option<Actor>,
     pub prev_hash: Option<String>,
     pub public_key: String,
@@ -87,6 +90,9 @@ impl Receipt {
         write_value(&mut out, &self.params)?;
         out.push_str(if self.success { ",\"success\":true" } else { ",\"success\":false" });
         out.push_str(&format!(",\"ts_ms\":{}", self.ts_ms));
+        if let Some(seq) = self.seq {
+            out.push_str(&format!(",\"seq\":{}", seq));
+        }
         if let Some(actor) = &self.actor {
             out.push_str(",\"actor\":{");
             let members = [("agent", &actor.agent), ("user", &actor.user)];
@@ -153,6 +159,10 @@ impl Receipt {
             params: obj.get("params").cloned().ok_or_else(|| err("params missing"))?,
             success: obj.get("success").and_then(Value::as_bool).ok_or_else(|| err("success missing or not a boolean"))?,
             ts_ms: obj.get("ts_ms").and_then(Value::as_u64).ok_or_else(|| err("ts_ms missing or not a non-negative integer"))?,
+            seq: match obj.get("seq") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(v.as_u64().ok_or_else(|| err("seq is not a non-negative integer"))?),
+            },
             actor,
             prev_hash: optional_string(obj.get("prev_hash"), "prev_hash")?,
             public_key: string("public_key")?,
@@ -178,6 +188,7 @@ pub fn sign(key: &SigningKey, entry: Entry, prev_hash: Option<String>) -> Result
         params: entry.params,
         success: entry.success,
         ts_ms: entry.ts_ms,
+        seq: None,
         actor: entry.actor,
         prev_hash,
         public_key: encode_hex(key.verifying_key().as_bytes()),
@@ -321,6 +332,10 @@ pub fn verify_log(log: &[u8], anchor: &VerifyingKey) -> Report {
     // After an unparseable line, prev_hash values stop being meaningful
     // (step 1), but each line's own signature can still be checked.
     let mut chain_known = true;
+    // A step_id names one action: seen again, the line re-records it, even
+    // when its signature and link are fine (draft -01).
+    let mut step_ids: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut seqs: Vec<Option<u64>> = Vec::with_capacity(lines.len());
     for (i, raw) in lines.iter().enumerate() {
         let n = i + 1;
         let mut fail = |reason: String| failures.push(Failure { line: n, reason });
@@ -329,9 +344,16 @@ pub fn verify_log(log: &[u8], anchor: &VerifyingKey) -> Report {
             Err(e) => {
                 fail(e.0);
                 chain_known = false;
+                seqs.push(None);
                 continue;
             }
         };
+        if let Some(first) = step_ids.get(&receipt.step_id) {
+            fail(format!("step_id repeats line {}: the same action recorded twice", first));
+        } else {
+            step_ids.insert(receipt.step_id.clone(), n);
+        }
+        seqs.push(receipt.seq);
         match receipt.verify_signature() {
             Ok(key) if key != *anchor => fail("signed by another key".into()),
             Ok(_) => {}
@@ -345,6 +367,24 @@ pub fn verify_log(log: &[u8], anchor: &VerifyingKey) -> Report {
             _ => {}
         }
         chain_known = true;
+    }
+    // The seq profile is in use once any line carries a seq: from then on
+    // every line must, counting 0, 1, 2... A position skipped is a line
+    // missing; one reused or going back is a line repeated or out of order.
+    if seqs.iter().any(Option::is_some) {
+        let mut prev: Option<u64> = None;
+        for (i, seq) in seqs.iter().enumerate() {
+            let n = i + 1;
+            match (*seq, prev) {
+                (None, _) => failures.push(Failure { line: n, reason: "seq gap: no seq on a line of a numbered log".into() }),
+                (Some(v), None) if i == 0 && v != 0 => failures.push(Failure { line: n, reason: format!("seq gap: the first line carries seq {}, not 0", v) }),
+                (Some(v), Some(p)) if v <= p => failures.push(Failure { line: n, reason: format!("seq repeat: {} after {}", v, p) }),
+                (Some(v), Some(p)) if v != p + 1 => failures.push(Failure { line: n, reason: format!("seq gap: {} after {}", v, p) }),
+                _ => {}
+            }
+            prev = *seq;
+        }
+        failures.sort_by_key(|f| f.line);
     }
     Report { lines: lines.len(), failures }
 }

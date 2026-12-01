@@ -75,8 +75,12 @@ const SECRET_SCAN_LIMIT: usize = 20_000;
 const GIT_FLAGS_REFUSED_WHEN_TAINTED: &[&str] = &["--output", "--ext-diff", "--no-index", "--exec-path"];
 
 /// Programs that only read files: allowed once tainted when every path they
-/// are given is inside the project and none is a secret.
-const READERS: &[&str] = &["cat", "head", "tail", "wc", "grep", "rg", "less", "diff"];
+/// are given is inside the project and none is a secret. Not `less`: it runs the
+/// `LESSOPEN`/`LESSCLOSE` input preprocessor (commonly `lesspipe`) on the file it
+/// opens, even with no terminal, so reading a crafted file through it can launch
+/// a program on tainted content — the same read-looking-but-runs-code shape as a
+/// git config driver. An agent reads with `cat`/`head`/`tail` instead.
+const READERS: &[&str] = &["cat", "head", "tail", "wc", "grep", "rg", "diff"];
 
 /// Programs whose output comes from outside: a command that runs one of
 /// them taints the session. Matched on every word of the command.
@@ -1038,6 +1042,8 @@ mod tests {
         for c in ["cat ~/notes.txt", "cat /etc/passwd", "cat .env", "grep -r key /home/u", "head ../other/file", "cat ~/.ssh/id_rsa"] {
             assert!(matches!(p.decide("Bash", &bash(c), true), Verdict::Deny(_)), "{c}");
         }
+        // `less` is not a plain reader: LESSOPEN/lesspipe runs a program on the file.
+        assert!(matches!(p.decide("Bash", &bash("less README.md"), true), Verdict::Deny(_)));
     }
 
     #[test]

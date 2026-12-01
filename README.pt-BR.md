@@ -40,7 +40,7 @@ Mais, cerca de um minuto cada: [um agente lê uma página envenenada](https://gi
 
 ## Agentes de código também
 
-Seu agente de código lê issues, páginas e downloads o dia todo. O `cleimesh guard install` põe o Claude Code atrás da mesma regra, pelo hook dele: depois que a sessão traz conteúdo de fora, o push, o segredo, o pipe para o `curl` e a edição do `CLAUDE.md` esperam uma pessoa, e cada decisão é um recibo assinado. Numa execução real, o Claude Code leu uma issue envenenada, recebeu o pedido de dar push e ler o `.env`, e os dois foram recusados; o servidor do atacante recebeu 0 conexões ([como funciona e os limites](examples/guard/README.md), em inglês).
+Seu agente de código lê issues, páginas e downloads o dia todo. O `cleimesh guard install` põe o Claude Code (ou o Codex, com `--agent codex`) atrás da mesma regra, pelo hook dele: depois que a sessão traz conteúdo de fora, o push, o segredo, o pipe para o `curl` e a edição do `CLAUDE.md` esperam uma pessoa, e cada decisão é um recibo assinado. Numa execução real, o Claude Code leu uma issue envenenada, recebeu o pedido de dar push e ler o `.env`, e os dois foram recusados; o servidor do atacante recebeu 0 conexões ([como funciona e os limites](examples/guard/README.md), em inglês).
 
 ![Uma sessão real do Claude Code depois de ler uma issue envenenada: git push com redirecionamento, a leitura do .env e o git push são recusados pelo cleimesh guard, e o Claude relata que o hook os bloqueou](examples/guard/guard.gif)
 

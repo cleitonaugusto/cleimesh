@@ -204,8 +204,11 @@ enum Commands {
 
 #[derive(Subcommand)]
 enum GuardCommands {
-    /// Add the guard's PreToolUse hook to Claude Code's settings (yours, for every project, or one project's). Shows the change and asks first
+    /// Add the guard's PreToolUse hook to the agent's settings (yours, for every project, or one project's): Claude Code by default, or Codex with `--agent codex`. Shows the change and asks first
     Install {
+        /// The coding agent
+        #[arg(long, value_enum, default_value = "claude-code")]
+        agent: guard::AgentKind,
         /// Install for this project only (<DIR>/.claude/settings.json) instead of every project (~/.claude/settings.json)
         #[arg(long, value_name = "DIR")]
         project: Option<PathBuf>,
@@ -216,8 +219,10 @@ enum GuardCommands {
         #[arg(long, short = 'y')]
         yes: bool,
     },
-    /// Remove the guard's hook from Claude Code's settings
+    /// Remove the guard's hook from the agent's settings
     Uninstall {
+        #[arg(long, value_enum, default_value = "claude-code")]
+        agent: guard::AgentKind,
         #[arg(long, value_name = "DIR")]
         project: Option<PathBuf>,
     },
@@ -249,16 +254,19 @@ enum GuardCommands {
 
 #[derive(clap::Args, Clone, Default)]
 struct GuardPathArgs {
-    /// Guard state directory (default: <data dir>/cleimesh/guard)
+    /// The coding agent whose sessions these are (default: claude-code)
+    #[arg(long, value_enum)]
+    agent: Option<guard::AgentKind>,
+    /// Guard state directory (default: <data dir>/cleimesh/guard, or guard-<agent> for other agents)
     #[arg(long, value_name = "DIR")]
     dir: Option<PathBuf>,
-    /// Receipt log (default: <data dir>/cleimesh/receipts/claude-code.jsonl)
+    /// Receipt log (default: <data dir>/cleimesh/receipts/<agent>.jsonl)
     #[arg(long, value_name = "FILE")]
     receipts: Option<PathBuf>,
     /// Key that signs the receipts (default: the node key)
     #[arg(long, value_name = "FILE")]
     identity: Option<PathBuf>,
-    /// Settings: commands allowed once tainted, read-only MCP tools, trusted paths (default: <config dir>/cleimesh/guard/claude-code.json)
+    /// Settings: commands allowed once tainted, read-only MCP tools, trusted paths (default: <config dir>/cleimesh/guard/<agent>.json)
     #[arg(long, value_name = "FILE")]
     config: Option<PathBuf>,
 }
@@ -2122,18 +2130,29 @@ fn audit_tail(count: usize, receipts: Option<PathBuf>, json: bool) -> Result<()>
 
 fn guard_paths(a: GuardPathArgs) -> Result<guard::Paths> {
     let dirs = directories::ProjectDirs::from("", "", "cleimesh").ok_or_else(|| anyhow::anyhow!("Cannot find the data and config directories"))?;
+    let agent = a.agent.unwrap_or_default();
+    let state = if agent == guard::AgentKind::ClaudeCode { "guard".to_string() } else { format!("guard-{}", agent.name()) };
     Ok(guard::Paths {
-        dir: a.dir.unwrap_or_else(|| dirs.data_dir().join("guard")),
-        receipts: a.receipts.unwrap_or_else(|| dirs.data_dir().join("receipts").join("claude-code.jsonl")),
+        dir: a.dir.unwrap_or_else(|| dirs.data_dir().join(state)),
+        receipts: a.receipts.unwrap_or_else(|| dirs.data_dir().join("receipts").join(format!("{}.jsonl", agent.name()))),
         identity: identity_key_path(a.identity, node_key::NODE_KEY_FILE)?,
-        config: a.config.unwrap_or_else(|| dirs.config_dir().join("guard").join("claude-code.json")),
+        config: a.config.unwrap_or_else(|| dirs.config_dir().join("guard").join(format!("{}.json", agent.name()))),
+        agent,
     })
 }
 
-fn claude_settings_path(project: &Option<PathBuf>) -> Result<PathBuf> {
-    Ok(match project {
-        Some(dir) => dir.join(".claude").join("settings.json"),
-        None => directories::BaseDirs::new().ok_or_else(|| anyhow::anyhow!("Cannot find the home directory"))?.home_dir().join(".claude").join("settings.json"),
+/// Claude Code: `.claude/settings.json`; Codex: `.codex/hooks.json`
+/// (`$CODEX_HOME/hooks.json` for every project).
+fn agent_settings_path(agent: guard::AgentKind, project: &Option<PathBuf>) -> Result<PathBuf> {
+    let (dir, file) = match agent {
+        guard::AgentKind::ClaudeCode => (".claude", "settings.json"),
+        guard::AgentKind::Codex => (".codex", "hooks.json"),
+    };
+    let home = || -> Result<PathBuf> { Ok(directories::BaseDirs::new().ok_or_else(|| anyhow::anyhow!("Cannot find the home directory"))?.home_dir().to_path_buf()) };
+    Ok(match (project, agent) {
+        (Some(p), _) => p.join(dir).join(file),
+        (None, guard::AgentKind::Codex) => std::env::var_os("CODEX_HOME").map(PathBuf::from).map(Ok).unwrap_or_else(|| home().map(|h| h.join(dir)))?.join(file),
+        (None, _) => home()?.join(dir).join(file),
     })
 }
 
@@ -2158,10 +2177,10 @@ fn guard_command(cmd: GuardCommands) -> Result<()> {
             };
             std::process::exit(code);
         }
-        GuardCommands::Install { project, print, yes } => {
-            let path = claude_settings_path(&project)?;
+        GuardCommands::Install { agent, project, print, yes } => {
+            let path = agent_settings_path(agent, &project)?;
             let exe = std::env::current_exe().and_then(std::fs::canonicalize).map_err(|e| anyhow::anyhow!("Cannot find this binary: {}", e))?;
-            let (settings, added) = guard::with_hook(read_settings(&path)?, guard::hook_entry(&exe, &[]))?;
+            let (settings, added) = guard::with_hook(read_settings(&path)?, guard::hook_entry(&exe, agent, &[]))?;
             let text = serde_json::to_string_pretty(&settings).map_err(|e| anyhow::anyhow!("{}", e))? + "\n";
             if print {
                 print!("{text}");
@@ -2171,7 +2190,7 @@ fn guard_command(cmd: GuardCommands) -> Result<()> {
                 println!("The guard is already in {}", path.display());
                 return Ok(());
             }
-            println!("Adds a PreToolUse hook to {}:\n  {} guard hook (before every tool call; refuses with exit 2, fails closed)\nReceipts: <data dir>/cleimesh/receipts/claude-code.jsonl. Settings already there are kept.", path.display(), exe.display());
+            println!("Adds a PreToolUse hook to {}:\n  {} guard hook (before every tool call; refuses with exit 2, fails closed)\nReceipts: <data dir>/cleimesh/receipts/{}.jsonl. Settings already there are kept.", path.display(), exe.display(), agent.name());
             if !yes {
                 use std::io::{BufRead, Write};
                 print!("Go ahead? [y/N] ");
@@ -2187,10 +2206,13 @@ fn guard_command(cmd: GuardCommands) -> Result<()> {
                 std::fs::create_dir_all(dir).map_err(|e| anyhow::anyhow!("Cannot create {}: {}", dir.display(), e))?;
             }
             std::fs::write(&path, text).map_err(|e| anyhow::anyhow!("Cannot write {}: {}", path.display(), e))?;
-            println!("Guard installed in {}. It applies to Claude Code sessions started from now on.", path.display());
+            match agent {
+                guard::AgentKind::ClaudeCode => println!("Guard installed in {}. It applies to Claude Code sessions started from now on.", path.display()),
+                guard::AgentKind::Codex => println!("Guard installed in {}. Codex runs a hook only after you trust it: open `/hooks` in Codex and trust the cleimesh guard entry. Codex's hosted web search doesn't go through hooks; a shell fetch (curl, gh) does.", path.display()),
+            }
         }
-        GuardCommands::Uninstall { project } => {
-            let path = claude_settings_path(&project)?;
+        GuardCommands::Uninstall { agent, project } => {
+            let path = agent_settings_path(agent, &project)?;
             let (settings, removed) = guard::without_hook(read_settings(&path)?);
             if removed {
                 std::fs::write(&path, serde_json::to_string_pretty(&settings).map_err(|e| anyhow::anyhow!("{}", e))? + "\n").map_err(|e| anyhow::anyhow!("Cannot write {}: {}", path.display(), e))?;

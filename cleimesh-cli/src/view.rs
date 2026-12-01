@@ -44,8 +44,10 @@ fn when(ts_ms: u64) -> String {
 }
 
 fn short_agent(holder: &str) -> String {
-    if let Some(session) = holder.strip_prefix("claude-code:session:") {
-        return format!("Claude Code session {}", session.chars().take(8).collect::<String>());
+    for (prefix, name) in [("claude-code:session:", "Claude Code"), ("codex:session:", "Codex")] {
+        if let Some(session) = holder.strip_prefix(prefix) {
+            return format!("{name} session {}", session.chars().take(8).collect::<String>());
+        }
     }
     let h = holder.strip_prefix(THUMBPRINT).unwrap_or(holder);
     h.chars().take(10).collect()
@@ -254,7 +256,7 @@ pub fn render(lines: &[String], source: &str, verification: &Verification, gener
                         }
                     }
                 } else if a["kind"] == "guard" {
-                    row.text.push_str(" Passed on to Claude Code, whose own permissions still apply.");
+                    row.text.push_str(" Passed on to the agent, whose own permissions still apply.");
                 } else {
                     row.text.push_str(" No result recorded yet.");
                 }

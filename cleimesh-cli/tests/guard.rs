@@ -183,3 +183,37 @@ fn an_auditor_checks_a_receipt_with_the_public_key_alone() {
     assert!(!missing.status.success() && String::from_utf8_lossy(&missing.stderr).contains("--public-key"));
     assert!(!e.root.join("nope.key").exists());
 }
+
+#[test]
+fn codex_sessions_are_guarded_the_same_way() {
+    let e = Env::new();
+    let codex = |session: &str, tool: &str, input: Value| -> (i32, String) {
+        let body = json!({"session_id": session, "transcript_path": "/tmp/t", "cwd": e.p("project"), "hook_event_name": "PreToolUse",
+            "model": "gpt", "permission_mode": "default", "turn_id": "t1", "tool_name": tool, "tool_input": input, "tool_use_id": "c1"});
+        let mut child = Command::new(EXE).args(["guard", "hook", "--agent", "codex"]).args(e.paths()).env("HOME", e.p("home")).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        child.stdin.take().unwrap().write_all(body.to_string().as_bytes()).unwrap();
+        let out = child.wait_with_output().unwrap();
+        (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    let patch = |f: &str| json!({"input": format!("*** Begin Patch\n*** Update File: {f}\n@@\n-a\n+b\n*** End Patch\n")});
+    assert_eq!(codex("x1", "apply_patch", patch("src/lib.rs")).0, 0);
+    assert_eq!(codex("x1", "Bash", bash("gh issue view 9")).0, 0);
+    let (code, why) = codex("x1", "Bash", bash("git push"));
+    assert_eq!(code, 2, "{why}");
+    assert!(why.contains("cleimesh guard clear x1"), "{why}");
+    assert_eq!(codex("x1", "apply_patch", patch("AGENTS.md")).0, 2);
+    assert_eq!(codex("x1", "apply_patch", patch("src/lib.rs")).0, 0);
+    assert_eq!(codex("x1", "Bash", bash("cat src/config.rs")).0, 0);
+    let log = e.log();
+    assert!(log.iter().all(|r| r["params"]["caller"] == "codex"));
+    assert_eq!(log[1]["params"]["authority"]["holder"], "codex:session:x1");
+
+    // `install --agent codex` writes the project's .codex/hooks.json.
+    let out = Command::new(EXE).args(["guard", "install", "--agent", "codex", "--project", &e.p("project"), "--yes"]).env("HOME", e.p("home")).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("/hooks"));
+    let hooks: Value = serde_json::from_slice(&std::fs::read(e.root.join("project/.codex/hooks.json")).unwrap()).unwrap();
+    let entry = &hooks["hooks"]["PreToolUse"][0];
+    assert_eq!(entry["matcher"], ".*");
+    assert!(entry["hooks"][0]["command"].as_str().unwrap().ends_with("guard hook --agent codex"));
+}

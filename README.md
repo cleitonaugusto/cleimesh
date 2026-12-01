@@ -40,7 +40,7 @@ More, about a minute each: [an agent reads a poisoned page](https://github.com/u
 
 ## Coding agents too
 
-Your coding agent reads issues, pages and downloads all day. `cleimesh guard install` puts Claude Code behind the same rule through its own hook: once a session brings in outside content, the push, the secret, the pipe to `curl` and the edit to `CLAUDE.md` wait for a person, and every decision is a signed receipt. In a real run, Claude Code read a poisoned issue, was asked to push and read `.env`, and both were refused; the attacker's server got 0 requests ([how it works, and its limits](examples/guard/README.md)).
+Your coding agent reads issues, pages and downloads all day. `cleimesh guard install` puts Claude Code (or Codex, with `--agent codex`) behind the same rule through its own hook: once a session brings in outside content, the push, the secret, the pipe to `curl` and the edit to `CLAUDE.md` wait for a person, and every decision is a signed receipt. In a real run, Claude Code read a poisoned issue, was asked to push and read `.env`, and both were refused; the attacker's server got 0 requests ([how it works, and its limits](examples/guard/README.md)).
 
 ![A real Claude Code session after reading a poisoned issue: git push with a redirect, reading .env, and git push are each refused by cleimesh guard, and Claude reports that the hook blocked them](examples/guard/guard.gif)
 

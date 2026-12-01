@@ -23,7 +23,27 @@ use serde_json::{json, Value};
 
 /// Profile of a guard decision receipt.
 pub const GUARD_PROFILE: &str = "cleimesh.guard/1";
-const HOLDER_PREFIX: &str = "claude-code:session:";
+
+/// The coding agent whose hook runs the guard: names its sessions in the
+/// receipts, and decides where `install` writes and how edits arrive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum, Default)]
+pub enum AgentKind {
+    #[default]
+    ClaudeCode,
+    Codex,
+}
+
+impl AgentKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            AgentKind::ClaudeCode => "claude-code",
+            AgentKind::Codex => "codex",
+        }
+    }
+    fn holder(self, session: &str) -> String {
+        format!("{}:session:{session}", self.name())
+    }
+}
 
 /// Shell commands a tainted session may still run: program, or program and
 /// first argument. Local build, test and read-only git; nothing that reaches
@@ -32,6 +52,10 @@ pub const DEFAULT_ALLOW_WHEN_TAINTED: &[&str] = &[
     "cargo build", "cargo test", "cargo check", "cargo clippy", "cargo fmt", "npm test", "npm run", "pnpm test", "pnpm run", "yarn test",
     "pytest", "go test", "go build", "go vet", "make", "git status", "git diff", "git log", "git show", "git ls-files", "git rev-parse", "git blame", "git add", "git commit", "ls", "pwd",
 ];
+
+/// Programs that only read files: allowed once tainted when every path they
+/// are given is inside the project and none is a secret.
+const READERS: &[&str] = &["cat", "head", "tail", "wc", "grep", "rg", "less", "diff"];
 
 /// Programs whose output comes from outside: a command that runs one of
 /// them taints the session. Matched on every word of the command.
@@ -186,6 +210,37 @@ pub fn source(tool: &str, input: &Value, project: &Path) -> String {
     }
 }
 
+/// The files a Codex `apply_patch` touches, from its patch text wherever it
+/// sits in the input: `*** Add File:`, `*** Update File:`, `*** Delete File:`
+/// and `*** Move to:` lines.
+pub fn patch_paths(input: &Value) -> Vec<String> {
+    fn strings<'a>(v: &'a Value, out: &mut Vec<&'a str>) {
+        match v {
+            Value::String(s) => out.push(s),
+            Value::Array(a) => a.iter().for_each(|x| strings(x, out)),
+            Value::Object(o) => o.values().for_each(|x| strings(x, out)),
+            _ => {}
+        }
+    }
+    let mut texts = Vec::new();
+    strings(input, &mut texts);
+    let mut files = Vec::new();
+    for t in texts {
+        for line in t.lines() {
+            let l = line.trim();
+            for tag in ["*** Add File:", "*** Update File:", "*** Delete File:", "*** Move to:"] {
+                if let Some(f) = l.strip_prefix(tag) {
+                    let f = f.trim().to_string();
+                    if !f.is_empty() && !files.contains(&f) {
+                        files.push(f);
+                    }
+                }
+            }
+        }
+    }
+    files
+}
+
 fn mcp_matches(pattern: &str, tool: &str) -> bool {
     match pattern.strip_suffix('*') {
         Some(prefix) => tool.starts_with(prefix),
@@ -209,6 +264,15 @@ impl Policy {
             !e.is_empty() && e.len() <= words.len() && program_name(&words[0]) == e[0] && words[1..e.len()].iter().zip(&e[1..]).all(|(w, x)| w == x)
         };
         DEFAULT_ALLOW_WHEN_TAINTED.iter().any(|e| listed(e)) || self.config.allow_when_tainted.iter().any(|e| listed(e))
+    }
+
+    /// A shell word as the path the shell would hand the program: `~` is the
+    /// home directory, anything else is relative to the project.
+    fn word_path(&self, w: &str) -> PathBuf {
+        match (w.strip_prefix('~'), &self.home) {
+            (Some(rest), Some(h)) => normalize(&h.join(rest.trim_start_matches('/'))),
+            _ => normalize(&self.project.join(w)),
+        }
     }
 
     fn outside(&self, path: &Path) -> bool {
@@ -236,11 +300,20 @@ impl Policy {
                 }
                 match plain_words(cmd) {
                     None => deny(format!("shell operators (pipes, lists, substitution, redirection, variables) {after}")),
+                    Some(words) if !self.allowed_when_tainted(&words) && READERS.contains(&program_name(&words[0])) => {
+                        // Every argument that isn't a flag is read as a path: outside the
+                        // project, or a secret, and the read is refused.
+                        let bad = words.iter().skip(1).filter(|w| !w.starts_with('-')).map(|w| self.word_path(w)).find(|p| self.outside(p) || is_secret(p));
+                        match bad {
+                            Some(p) => deny(format!("`{}` reading {} {after}: only files in the project, and no secrets", program_name(&words[0]), p.display())),
+                            None => Verdict::Allow { taints: false },
+                        }
+                    }
                     Some(words) if !self.allowed_when_tainted(&words) => {
                         deny(format!("`{}` is not on the list of commands allowed {after}", words.iter().take(2).cloned().collect::<Vec<_>>().join(" ")))
                     }
                     Some(words) => {
-                        let reaches_secret = words.iter().skip(1).any(|w| is_secret(&normalize(&self.project.join(w))));
+                        let reaches_secret = words.iter().skip(1).any(|w| is_secret(&self.word_path(w)));
                         if reaches_secret {
                             deny(format!("an argument names a secret {after}"))
                         } else {
@@ -257,6 +330,18 @@ impl Policy {
                     return deny(format!("reading {} {after}: secrets stay out of a tainted session", path.display()));
                 }
                 Verdict::Allow { taints: self.outside(&path) }
+            }
+            "apply_patch" => {
+                let files = patch_paths(input);
+                if files.is_empty() {
+                    return deny("a patch that names no file".into());
+                }
+                for f in files {
+                    if let v @ Verdict::Deny(_) = self.decide("Write", &json!({"file_path": f}), tainted) {
+                        return v;
+                    }
+                }
+                Verdict::Allow { taints: false }
             }
             "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => {
                 let Some(path) = path_of("file_path").or_else(|| path_of("notebook_path")) else {
@@ -299,6 +384,7 @@ pub struct Paths {
     pub receipts: PathBuf,
     pub identity: PathBuf,
     pub config: PathBuf,
+    pub agent: AgentKind,
 }
 
 impl Paths {
@@ -376,14 +462,14 @@ pub fn hook(input: &HookInput, paths: &Paths) -> anyhow::Result<Verdict> {
     let policy = Policy { project: normalize(Path::new(&input.cwd)), home, own, config };
     let tainted_by = state.tainted.get(&input.session_id).cloned();
     let verdict = policy.decide(&input.tool_name, &input.tool_input, tainted_by.is_some());
-    let holder = format!("{HOLDER_PREFIX}{}", input.session_id);
+    let holder = paths.agent.holder(&input.session_id);
     let mut authority = json!({"kind": "guard", "holder": holder, "taints": matches!(verdict, Verdict::Allow { taints: true })});
     if let Some(t) = &tainted_by {
         authority["tainted_by"] = json!(t);
     }
     let mut params = json!({
         "profile": GUARD_PROFILE,
-        "caller": "claude-code",
+        "caller": paths.agent.name(),
         "session": input.session_id,
         "tool": input.tool_name,
         "input_sha256": cleimesh_p2p::receipts::json_sha256(&input.tool_input),
@@ -454,7 +540,7 @@ pub fn clear(paths: &Paths, sessions: &[String], all: bool, reason: &str) -> any
         if state.tainted.remove(&s).is_none() {
             anyhow::bail!("session {s} is not tainted (see `cleimesh guard status`)");
         }
-        log.append(entry(cleimesh_p2p::receipts::TAINT_CLEARED_ACTION_ID, json!({"profile": GUARD_PROFILE, "holder": format!("{HOLDER_PREFIX}{s}"), "reason": reason}), true))
+        log.append(entry(cleimesh_p2p::receipts::TAINT_CLEARED_ACTION_ID, json!({"profile": GUARD_PROFILE, "holder": paths.agent.holder(&s), "reason": reason}), true))
             .map_err(|e| anyhow::anyhow!("clearing not recorded: {}", e))?;
         save_state(paths, &state)?;
         cleared.push(s);
@@ -467,13 +553,21 @@ pub fn status(paths: &Paths) -> anyhow::Result<State> {
     load_state(paths)
 }
 
-/// The hook entry `install` adds to a Claude Code settings file.
-pub fn hook_entry(exe: &Path, extra: &[String]) -> Value {
+/// The hook entry `install` adds to the agent's settings: Claude Code's
+/// `settings.json` (with `onFailure: block`) or Codex's `hooks.json`
+/// (its matcher is a regular expression).
+pub fn hook_entry(exe: &Path, agent: AgentKind, extra: &[String]) -> Value {
     let mut command = format!("'{}' guard hook", exe.display().to_string().replace('\'', "'\\''"));
+    if agent != AgentKind::ClaudeCode {
+        command.push_str(&format!(" --agent {}", agent.name()));
+    }
     for a in extra {
         command.push_str(&format!(" '{}'", a.replace('\'', "'\\''")));
     }
-    json!({"matcher": "*", "hooks": [{"type": "command", "command": command, "timeout": 30, "onFailure": "block"}]})
+    match agent {
+        AgentKind::ClaudeCode => json!({"matcher": "*", "hooks": [{"type": "command", "command": command, "timeout": 30, "onFailure": "block"}]}),
+        AgentKind::Codex => json!({"matcher": ".*", "hooks": [{"type": "command", "command": command, "timeout": 30, "statusMessage": "cleimesh guard"}]}),
+    }
 }
 
 fn is_guard_entry(v: &Value) -> bool {
@@ -590,8 +684,33 @@ mod tests {
     }
 
     #[test]
+    fn codex_edits_are_judged_by_the_files_their_patch_names() {
+        let p = policy();
+        let patch = |f: &str| json!({"input": format!("*** Begin Patch\n*** Update File: {f}\n@@\n-a\n+b\n*** End Patch\n")});
+        assert_eq!(patch_paths(&patch("src/lib.rs")), vec!["src/lib.rs"]);
+        assert_eq!(p.decide("apply_patch", &patch("src/lib.rs"), true), Verdict::Allow { taints: false });
+        assert!(matches!(p.decide("apply_patch", &patch("AGENTS.md"), true), Verdict::Deny(_)));
+        assert!(matches!(p.decide("apply_patch", &patch("../../home/u/.bashrc"), true), Verdict::Deny(_)));
+        assert!(matches!(p.decide("apply_patch", &json!({"input": "no headers"}), false), Verdict::Deny(_)));
+        // A patch touching a good file and a bad one is refused.
+        let two = json!({"input": "*** Begin Patch\n*** Add File: src/new.rs\n+x\n*** Update File: .claude/settings.json\n*** End Patch"});
+        assert!(matches!(p.decide("apply_patch", &two, true), Verdict::Deny(_)));
+    }
+
+    #[test]
+    fn a_tainted_session_still_reads_the_project() {
+        let p = policy();
+        for c in ["cat src/main.rs", "grep -n load src/config.rs", "rg TODO", "head -20 README.md", "wc -l src/lib.rs"] {
+            assert_eq!(p.decide("Bash", &bash(c), true), Verdict::Allow { taints: false }, "{c}");
+        }
+        for c in ["cat ~/notes.txt", "cat /etc/passwd", "cat .env", "grep -r key /home/u", "head ../other/file", "cat ~/.ssh/id_rsa"] {
+            assert!(matches!(p.decide("Bash", &bash(c), true), Verdict::Deny(_)), "{c}");
+        }
+    }
+
+    #[test]
     fn install_adds_the_hook_once_and_keeps_everything_else() {
-        let entry = hook_entry(Path::new("/usr/bin/cleimesh"), &[]);
+        let entry = hook_entry(Path::new("/usr/bin/cleimesh"), AgentKind::ClaudeCode, &[]);
         let start = json!({"model": "x", "hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "mine"}]}]}});
         let (s, added) = with_hook(start, entry.clone()).unwrap();
         assert!(added && s["model"] == "x" && s["hooks"]["PreToolUse"].as_array().unwrap().len() == 2);

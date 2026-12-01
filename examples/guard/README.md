@@ -1,9 +1,10 @@
-# Guard a coding agent: Claude Code
+# Guard a coding agent: Claude Code and Codex
 
 Your coding agent reads a GitHub issue, a web page or a downloaded file with an instruction hidden in it, and three steps later it runs `curl -d @.env …` or `git push` to somewhere new. A rule that judges each command on its own has to guess, because the command that leaks doesn't look like the read that caused it. `cleimesh guard` remembers the read.
 
 ```sh
-cleimesh guard install            # every project; or: --project <dir>
+cleimesh guard install                 # Claude Code, every project; or: --project <dir>
+cleimesh guard install --agent codex   # Codex: ~/.codex/hooks.json; then trust it in /hooks
 ```
 
 ![A real Claude Code session after reading a poisoned issue: git push with a redirect, reading .env, and git push are each refused by cleimesh guard](guard.gif)
@@ -23,6 +24,7 @@ Each tool call goes through `cleimesh guard hook` first. Once a session brings i
 
 until a person clears it, the session:
 
+- reads **files in the project** with `cat`, `head`, `tail`, `wc`, `grep`, `rg`, `less` or `diff`, when every path it names is inside the project and none is a secret;
 - runs only **listed shell commands with plain words**: local build, test and read-only git by default (`cargo test`, `npm test`, `pytest`, `go test`, `make`, `git status/diff/log/show/ls-files/rev-parse/blame/add/commit`, `ls`, `pwd`; not `find`, whose `-exec` runs anything). No pipes, lists, substitution, redirection or variables: those are how one allowed program becomes another;
 - reads **no secrets** (`~/.ssh`, `~/.aws`, `.env*`, `*.pem`, `*.key`, `id_*`, `.netrc`, `.npmrc`, credentials…);
 - writes **nothing outside the project**, and nothing that outlives the session: `CLAUDE.md`, `AGENTS.md`, `.claude/`, `~/.claude/` (memory, settings, hooks), `.git/hooks`, shell rc files;
@@ -73,4 +75,5 @@ cleimesh audit view   --receipts ~/.local/share/cleimesh/receipts/claude-code.js
 - **Data can leave through what stays allowed.** A fetch without a query string still names a host and a path. The guard keeps secrets out of a tainted session so there is less to carry.
 - **It fails closed.** If the hook can't decide (unreadable input, a receipt it can't write), the call is refused. Claude Code otherwise lets a call through when a hook fails, so the hook is installed with `onFailure: "block"` too.
 - **Claude Code's own permissions still apply.** The guard never answers "allow"; it refuses or stays out of the way.
-- Tested with the hook input Claude Code documents for `PreToolUse`. Cursor and Codex have similar hooks; not supported yet.
+- **Claude Code** is tested in real sessions (2.1.332). **Codex** is tested with the hook input its documentation describes, not yet in a live session: its edits arrive as `apply_patch`, and the guard judges each file the patch names. Codex runs a hook only after you trust it in `/hooks`, and its hosted web search doesn't go through hooks (a shell fetch such as `curl` or `gh` does).
+- Cursor has similar hooks; not supported yet.

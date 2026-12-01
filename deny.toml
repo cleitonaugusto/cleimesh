@@ -20,6 +20,11 @@ ignore = [
     { id = "RUSTSEC-2026-0391", reason = "zstd, via wasmtime's compilation cache (never enabled)" },
     { id = "RUSTSEC-2026-0398", reason = "zstd-safe, via wasmtime's compilation cache (never enabled)" },
     { id = "RUSTSEC-2026-0403", reason = "zstd-safe, via wasmtime's compilation cache (never enabled)" },
+    # snow 0.10's Noise handshake rollback bug, via libp2p-noise in cleimesh-p2p.
+    # The shipped CLI uses the node in Local mode only: no swarm listens or dials,
+    # and a token granting network is refused, so the handshake path is not
+    # exercised. Drop this once snow/libp2p ship a release with the fix.
+    { id = "RUSTSEC-2026-0626", reason = "snow Noise handshake, via libp2p-noise; cleimesh-p2p runs Local only, no swarm handshake; awaiting patched release" },
     # wasmtime (48.0.9), rmcp (3.11.0) and libp2p-gossipsub (0.50.1) are bumped
     # to clear their own advisories. The rest live outside the enforcement path:
     # zip only extracts utoipa-swagger-ui's own bundled UI at build time (never an

@@ -270,3 +270,54 @@ fn a_draft_head_assertion_catches_a_cut_head() {
     assert!(!assertion.matches(&cut));
     assert!(HeadAssertion::parse(&json.replace(r#""count":3"#, r#""count":4"#)).unwrap().verify(&key.verifying_key()).is_err());
 }
+
+// --- AER-1 record-level invalid cases, mapped onto our schema (C2) ---
+// Verfy (verfy-dev) re-made AER-1's record-level invalid vectors on real
+// receipts to test a checker's *reading* of a record. Our schema differs
+// (ts_ms is an integer epoch, not an ISO-8601 string; ids are opaque), so
+// the timestamp-string and id-casing cases do not map; the structural ones
+// do. Each crafted line must be refused, at parse or on verification.
+// Discussion: modelcontextprotocol #3215.
+
+/// VECTOR_1 with one substring replaced, as a one-line log.
+fn mutated(from: &str, to: &str) -> Vec<u8> {
+    log(&[&VECTOR_1.replace(from, to)])
+}
+
+#[test]
+fn aer1_record_level_invalid_cases_are_refused() {
+    let anchor = test_key().verifying_key();
+    let refused = |bytes: &[u8]| !verify_log(bytes, &anchor).ok();
+
+    // duplicate-member-name: a line a lenient parser would read two ways.
+    assert!(refused(&mutated(r#""step_id":"01J8Z7QX9K","#, r#""step_id":"01J8Z7QX9K","step_id":"x","#)), "duplicate member accepted");
+
+    // The AER-1 timestamp-string cases (impossible-date, feb29-non-leap,
+    // leap-second, lowercase-timestamp, timestamp-no-timezone) have no analog
+    // in a numeric epoch field; the analog is a non-integer ts_ms, refused:
+    assert!(refused(&mutated(r#""ts_ms":1755300000000"#, r#""ts_ms":1755300000000.5"#)), "fractional ts_ms accepted");
+    assert!(refused(&mutated(r#""ts_ms":1755300000000"#, r#""ts_ms":"1755300000000""#)), "string ts_ms accepted");
+    assert!(refused(&mutated(r#""ts_ms":1755300000000"#, r#""ts_ms":-1"#)), "negative ts_ms accepted");
+
+    // NaN: not JSON (serde rejects the bare token).
+    assert!(refused(&mutated(r#""ts_ms":1755300000000"#, r#""ts_ms":NaN"#)), "NaN accepted");
+
+    // seq: true — the case that bit a Python checker (True == 1). as_u64 on a
+    // bool is None here, so it is refused rather than counted as seq 1.
+    assert!(refused(&mutated(r#""success":true,"#, r#""success":true,"seq":true,"#)), "boolean seq accepted");
+
+    // non-utf8-bytes (a lone surrogate): not valid JSON.
+    assert!(refused(&mutated(r#""action_id":"kriya.gate.decision""#, r#""action_id":"\ud800""#)), "lone surrogate accepted");
+    // and a raw non-UTF-8 byte on the line is caught before parsing.
+    let mut raw = VECTOR_1.as_bytes().to_vec();
+    raw.push(0xFF);
+    raw.push(b'\n');
+    assert!(refused(&raw), "non-UTF-8 byte accepted");
+
+    // hash-bad-format: a signature that is not 128 lowercase hex is refused.
+    assert!(refused(&mutated(r#""signature":""#, r#""signature":"ZZ"#)), "malformed signature accepted");
+
+    // Control: the unmodified vector still verifies, so the refusals above
+    // are the checker reading the record, not a broken harness.
+    assert!(verify_log(&log(&[VECTOR_1]), &anchor).ok(), "control vector should verify");
+}

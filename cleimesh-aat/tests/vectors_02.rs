@@ -34,6 +34,7 @@ fn draft_02_vectors() {
     let defaults = &suite["params"];
 
     let (mut pass, mut fail) = (0, Vec::new());
+    let mut results: Vec<Value> = Vec::new();
     let vectors = suite["vectors"].as_array().unwrap();
     for v in vectors {
         let id = v["id"].as_str().unwrap();
@@ -80,6 +81,7 @@ fn draft_02_vectors() {
 
         let expected = v["expected"]["verdict"].as_str().unwrap();
         let got = if outcome.is_ok() { "PERMIT" } else { "DENY" };
+        results.push(serde_json::json!({"id": id, "verdict": got}));
         if std::env::var_os("AAT_VECTORS_VERBOSE").is_some() {
             let why = outcome.as_ref().err().map(|e| e.0.clone()).unwrap_or_default();
             eprintln!("{id}\t{expected}\t{}\t{why}", v["expected"]["step"]);
@@ -92,6 +94,13 @@ fn draft_02_vectors() {
         }
     }
     eprintln!("draft -02 vectors: {pass}/{} agree", vectors.len());
+    // Reproducible interop report (verdicts only, in suite order) for
+    // ietf/vectors/compare_results.py. Steps are a follow-up.
+    if let Ok(path) = std::env::var("AAT_RESULTS") {
+        std::fs::write(&path, format!("{}\n", serde_json::to_string_pretty(&Value::Array(results)).unwrap()))
+            .expect("write AAT_RESULTS");
+        eprintln!("wrote {} results to {path}", vectors.len());
+    }
     for f in &fail {
         eprintln!("  MISMATCH {f}");
     }

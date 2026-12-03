@@ -81,10 +81,14 @@ fn draft_02_vectors() {
 
         let expected = v["expected"]["verdict"].as_str().unwrap();
         let got = if outcome.is_ok() { "PERMIT" } else { "DENY" };
-        results.push(serde_json::json!({"id": id, "verdict": got}));
+        let my_step = outcome.as_ref().err().and_then(|e| e.1);
+        results.push(match my_step {
+            Some(step) => serde_json::json!({"id": id, "verdict": got, "step": step}),
+            None => serde_json::json!({"id": id, "verdict": got}),
+        });
         if std::env::var_os("AAT_VECTORS_VERBOSE").is_some() {
             let why = outcome.as_ref().err().map(|e| e.0.clone()).unwrap_or_default();
-            eprintln!("{id}\t{expected}\t{}\t{why}", v["expected"]["step"]);
+            eprintln!("{id}\t{expected}\t{}\t{}\t{why}", v["expected"]["step"], my_step.unwrap_or(""));
         }
         if got == expected {
             pass += 1;

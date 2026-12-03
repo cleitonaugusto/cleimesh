@@ -42,6 +42,26 @@ jobs:
       - name: Clippy (report only)
         run: cargo clippy --workspace --all-targets || true
 
+  # Interop against the AAT JWS test vectors, on a pinned copy of the suite.
+  aat-interop:
+    name: AAT JWS vector interop
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+      - name: Fetch the pinned AAT JWS vector suite
+        run: |
+          curl -sSLo /tmp/aat-jws-vectors.json \
+            https://raw.githubusercontent.com/tenuo-ai/tenuo/main/tests/vectors/aat-jws-vectors.json
+          echo "b7a42e9dfdce7fbc1f623670bf060f90e6d6b25f64384cbab1bd79363e82209b  /tmp/aat-jws-vectors.json" | sha256sum -c -
+      - name: Run the suite and regenerate the interop results
+        run: AAT_VECTORS=/tmp/aat-jws-vectors.json AAT_RESULTS="$PWD/cleimesh-aat/interop/aat-jws/results.json" cargo test -p cleimesh-aat --test vectors_02
+      - name: The committed results.json still matches (verdicts and steps)
+        run: git diff --exit-code cleimesh-aat/interop/aat-jws/results.json
+
   # RustSec advisories (what `cargo audit` checks), licenses and sources; policy in deny.toml.
   deny:
     name: Supply chain (cargo deny)

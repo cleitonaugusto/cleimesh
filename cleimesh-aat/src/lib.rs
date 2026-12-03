@@ -35,12 +35,31 @@ pub const MAX_TOKEN_LIFETIME: i64 = 90 * 24 * 3600;
 pub const POP_IAT_TOLERANCE: i64 = 30;
 
 /// Why a token was refused or could not be built. Every failure denies.
+/// Field 1 is the draft -02 section 8 step where verification stopped, when
+/// known; it is reported in interop runs, not used in the decision.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{0}")]
-pub struct Error(pub String);
+pub struct Error(pub String, pub Option<&'static str>);
 
 pub type Result<T> = std::result::Result<T, Error>;
 
 pub(crate) fn deny(reason: impl Into<String>) -> Error {
-    Error(reason.into())
+    Error(reason.into(), None)
+}
+
+impl Error {
+    /// Records the section 8 step where this denial happened (overwrites).
+    pub(crate) fn at(mut self, step: &'static str) -> Self {
+        self.1 = Some(step);
+        self
+    }
+
+    /// Records the step only if none is set, so an enclosing phase can fill
+    /// one in for an error raised deeper down without a step of its own.
+    pub(crate) fn or_at(mut self, step: &'static str) -> Self {
+        if self.1.is_none() {
+            self.1 = Some(step);
+        }
+        self
+    }
 }

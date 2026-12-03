@@ -121,42 +121,44 @@ pub fn verify_json(presentation: &Presentation, policy: &Policy, tool: &str, arg
     let chain = &presentation.chain;
     // 1.
     if chain.is_empty() {
-        return Err(deny("empty chain"));
+        return Err(deny("empty chain").at("1"));
     }
     // 2a, 2b.
     if chain.iter().any(|t| t.len() > limits.max_token_size) {
-        return Err(deny("token too large"));
+        return Err(deny("token too large").at("2a"));
     }
     if chain.iter().map(String::len).sum::<usize>() > limits.max_chain_size {
-        return Err(deny("chain too large"));
+        return Err(deny("chain too large").at("2b"));
     }
-    let compacts = chain.iter().map(|t| Compact::parse(t)).collect::<Result<Vec<_>>>()?;
+    let compacts = chain.iter().map(|t| Compact::parse(t)).collect::<Result<Vec<_>>>().map_err(|e| e.or_at("2c"))?;
     // 2c. Cycle detection on untrusted jti values.
     let mut jtis = HashSet::new();
     for c in &compacts {
-        if !jtis.insert(c.unverified_jti()?) {
-            return Err(deny("token repeated in chain"));
+        if !jtis.insert(c.unverified_jti().map_err(|e| e.or_at("2c"))?) {
+            return Err(deny("token repeated in chain").at("2c"));
         }
     }
 
     // 3a, 3b. Header, then the signature, then parse.
-    compacts[0].check_header(AAT_TYP)?;
+    compacts[0].check_header(AAT_TYP).map_err(|e| e.or_at("3a"))?;
     let (root_payload, anchor) = policy
         .trust_anchors
         .iter()
         .find_map(|anchor| compacts[0].verify(&anchor.jwk, AAT_TYP).ok().map(|p| (p, anchor)))
-        .ok_or_else(|| deny("root token not signed by a trust anchor"))?;
-    let root = parse_claims(&root_payload)?;
+        .ok_or_else(|| deny("root token not signed by a trust anchor").at("3b"))?;
+    let root = parse_claims(&root_payload).map_err(|e| e.or_at("3b"))?;
     check_root(&root, anchor, policy.now, limits)?;
     // 3m, 3n.
-    let mut grants = vec![grant(&root.authorization_details, limits.max_constraint_depth)?];
+    let mut grants = vec![grant(&root.authorization_details, limits.max_constraint_depth).map_err(|e| e.or_at("3n"))?];
 
     // 4.
     let mut claims = vec![root.clone()];
     for pair in compacts.windows(2) {
         let (parent_compact, child_compact) = (&pair[0], &pair[1]);
         let parent = claims.last().expect("chain starts with the root");
-        let child = parse_claims(&child_compact.verify(&parent.cnf.jwk, AAT_TYP)?)?;
+        // 4a (header and signature checked together by verify), then parse.
+        let child_payload = child_compact.verify(&parent.cnf.jwk, AAT_TYP).map_err(|e| e.or_at("4b"))?;
+        let child = parse_claims(&child_payload).map_err(|e| e.or_at("4b5"))?;
         let parent_grant = grants.last().expect("one grant per token");
         let child_grant = check_link(parent, parent_grant, &parent_compact.signing_input_hash(), &child, policy.now, limits)?;
         claims.push(child);
@@ -167,46 +169,49 @@ pub fn verify_json(presentation: &Presentation, policy: &Policy, tool: &str, arg
 
     // 5.
     if chain.len() as u64 != leaf.del_depth as u64 + 1 {
-        return Err(deny("chain length does not match leaf del_depth"));
+        return Err(deny("chain length does not match leaf del_depth").at("5"));
     }
 
     // 7a, 7b before 6b: whoever does not hold the leaf key can't make us
     // evaluate constraints.
-    let pop_payload = Compact::parse(&presentation.pop)?.verify(&leaf.cnf.jwk, POP_TYP)?;
-    let pop = PopClaims::parse(&pop_payload)?;
+    let pop_payload = Compact::parse(&presentation.pop)
+        .map_err(|e| e.or_at("7b"))?
+        .verify(&leaf.cnf.jwk, POP_TYP)
+        .map_err(|e| e.or_at("7b"))?;
+    let pop = PopClaims::parse(&pop_payload).map_err(|e| e.or_at("7c"))?;
 
     // 6a was `grant`. 6b.
-    reject_duplicate_keys(args_json.as_bytes())?;
-    admissible_numbers(args_json)?;
-    let args: Value = serde_json::from_str(args_json)?;
-    let args = args.as_object().ok_or_else(|| deny("tool arguments must be a JSON object"))?;
+    reject_duplicate_keys(args_json.as_bytes()).map_err(|e| e.or_at("6b"))?;
+    admissible_numbers(args_json).map_err(|e| e.or_at("6b"))?;
+    let args: Value = serde_json::from_str(args_json).map_err(|e| crate::Error::from(e).or_at("6b"))?;
+    let args = args.as_object().ok_or_else(|| deny("tool arguments must be a JSON object").at("6b"))?;
     check_call(leaf_grant, tool, args)?;
     // 6c.
     check_audiences(&claims, policy)?;
 
     // 7c.
     if pop.jti.is_empty() || pop.aat_id.is_empty() || pop.aat_hash.is_empty() || pop.aat_tool.is_empty() {
-        return Err(deny("proof of possession has an empty jti, aat_id, aat_hash or aat_tool"));
+        return Err(deny("proof of possession has an empty jti, aat_id, aat_hash or aat_tool").at("7c"));
     }
     if !pop.hta.is_object() {
-        return Err(deny("proof of possession hta is not an object"));
+        return Err(deny("proof of possession hta is not an object").at("7c"));
     }
     if pop.aat_id != leaf.jti {
-        return Err(deny("proof of possession is for another token"));
+        return Err(deny("proof of possession is for another token").at("7c"));
     }
     if pop.aat_hash != compacts.last().expect("chain is not empty").signing_input_hash() {
-        return Err(deny("proof of possession aat_hash does not match the leaf"));
+        return Err(deny("proof of possession aat_hash does not match the leaf").at("7c"));
     }
     // 7d.
     match (&pop.aat_aud, policy.audience) {
         (Some(aud), Some(me)) if aud == me => {}
-        (Some(_), _) => return Err(deny("proof of possession is for another audience")),
-        (None, _) if policy.require_pop_aud => return Err(deny("proof of possession has no aat_aud")),
+        (Some(_), _) => return Err(deny("proof of possession is for another audience").at("7d")),
+        (None, _) if policy.require_pop_aud => return Err(deny("proof of possession has no aat_aud").at("7d")),
         (None, _) => {}
     }
     // 7e.
     if pop.aat_tool != tool {
-        return Err(deny("proof of possession is for another tool"));
+        return Err(deny("proof of possession is for another tool").at("7e"));
     }
     // 7f.
     #[derive(Deserialize)]
@@ -214,18 +219,18 @@ pub fn verify_json(presentation: &Presentation, policy: &Policy, tool: &str, arg
         #[serde(borrow)]
         hta: &'a RawValue,
     }
-    let hta: Hta = serde_json::from_slice(&pop_payload)?;
-    admissible_numbers(hta.hta.get())?;
+    let hta: Hta = serde_json::from_slice(&pop_payload).map_err(|e| crate::Error::from(e).or_at("7f"))?;
+    admissible_numbers(hta.hta.get()).map_err(|e| e.or_at("7f"))?;
     if canonical(&pop.hta)? != canonical(&Value::Object(args.clone()))? {
-        return Err(deny("proof of possession is for other arguments"));
+        return Err(deny("proof of possession is for other arguments").at("7f"));
     }
     // 7g.
     if (pop.iat - policy.now).abs() > limits.pop_window {
-        return Err(deny("proof of possession is stale or from the future"));
+        return Err(deny("proof of possession is stale or from the future").at("7g"));
     }
     // 7h.
     if policy.require_nonce && !pop.nonce.as_deref().is_some_and(|n| policy.nonces.contains(&n)) {
-        return Err(deny("proof of possession has no nonce this enforcement point issued"));
+        return Err(deny("proof of possession has no nonce this enforcement point issued").at("7h"));
     }
 
     // 7i is the caller's ReplayGuard. 8.
@@ -253,41 +258,43 @@ fn canonical(v: &Value) -> Result<Vec<u8>> {
 /// Steps 3c to 3l.
 fn check_root(root: &Claims, anchor: &TrustAnchor, now: i64, limits: &Limits) -> Result<()> {
     if root.del_depth != 0 {
-        return Err(deny("root del_depth is not 0"));
+        return Err(deny("root del_depth is not 0").at("3c"));
     }
     if root.par_hash.is_some() {
-        return Err(deny("root has par_hash"));
+        return Err(deny("root has par_hash").at("3d"));
     }
-    check_times(root, now, limits)?;
+    check_times(root, now, limits, ["3e", "3f", "3g"])?;
     if root.exp > root.iat + limits.max_token_lifetime {
-        return Err(deny("root lifetime too long"));
+        return Err(deny("root lifetime too long").at("3h"));
     }
     if root.del_max_depth > limits.max_delegation_depth {
-        return Err(deny("root del_max_depth above the implementation limit"));
+        return Err(deny("root del_max_depth above the implementation limit").at("3i"));
     }
     if root.jti.is_empty() {
-        return Err(deny("root jti is empty"));
+        return Err(deny("root jti is empty").at("3j"));
     }
     if !is_uri(&root.iss) {
-        return Err(deny("root iss is not a URI"));
+        return Err(deny("root iss is not a URI").at("3k"));
     }
     if anchor.iss != root.iss {
-        return Err(deny("root iss is not the verifying trust anchor's issuer"));
+        return Err(deny("root iss is not the verifying trust anchor's issuer").at("3k"));
     }
-    root.cnf.jwk.verifying_key()?;
+    root.cnf.jwk.verifying_key().map_err(|e| e.or_at("3l"))?;
     Ok(())
 }
 
-/// `exp > now`, `iat <= now + skew`, `exp > iat`.
-fn check_times(token: &Claims, now: i64, limits: &Limits) -> Result<()> {
+/// `exp > now`, `iat <= now + skew`, `exp > iat`. `steps` names the section 8
+/// step for each check, which differs for the root (3e, 3f, 3g) and a child
+/// (4i, 4k, 4l).
+fn check_times(token: &Claims, now: i64, limits: &Limits, steps: [&'static str; 3]) -> Result<()> {
     if token.exp <= now {
-        return Err(deny("token expired"));
+        return Err(deny("token expired").at(steps[0]));
     }
     if token.iat > now + limits.max_iat_skew {
-        return Err(deny("token issued in the future"));
+        return Err(deny("token issued in the future").at(steps[1]));
     }
     if token.exp <= token.iat {
-        return Err(deny("token exp not after iat"));
+        return Err(deny("token exp not after iat").at(steps[2]));
     }
     Ok(())
 }
@@ -298,39 +305,42 @@ fn check_times(token: &Claims, now: i64, limits: &Limits) -> Result<()> {
 pub(crate) fn check_link(parent: &Claims, parent_grant: &Grant, parent_hash: &str, child: &Claims, now: i64, limits: &Limits) -> Result<Grant> {
     // b1, b2, b5.
     if child.jti.is_empty() {
-        return Err(deny("child jti is empty"));
+        return Err(deny("child jti is empty").at("4b1"));
     }
-    child.cnf.jwk.verifying_key()?;
-    let par_hash = child.par_hash.as_deref().ok_or_else(|| deny("child has no par_hash"))?;
+    child.cnf.jwk.verifying_key().map_err(|e| e.or_at("4b2"))?;
+    let par_hash = child.par_hash.as_deref().ok_or_else(|| deny("child has no par_hash").at("4b5"))?;
     // c. I1
     if child.iss != parent.cnf.jwk.thumbprint_uri() {
-        return Err(deny("child not issued by the parent's holder"));
+        return Err(deny("child not issued by the parent's holder").at("4c"));
     }
     // d-g, m. I2
     if child.del_depth != parent.del_depth + 1 {
-        return Err(deny("del_depth does not increase by one"));
+        return Err(deny("del_depth does not increase by one").at("4d"));
     }
-    if child.del_depth > parent.del_max_depth || child.del_depth > limits.max_delegation_depth || child.del_depth > child.del_max_depth {
-        return Err(deny("delegation deeper than allowed"));
+    if child.del_depth > parent.del_max_depth || child.del_depth > limits.max_delegation_depth {
+        return Err(deny("delegation deeper than allowed").at("4e"));
+    }
+    if child.del_depth > child.del_max_depth {
+        return Err(deny("delegation deeper than its own del_max_depth").at("4m"));
     }
     if child.del_max_depth > parent.del_max_depth {
-        return Err(deny("del_max_depth raised"));
+        return Err(deny("del_max_depth raised").at("4g"));
     }
     // h-l. I3
     if child.exp > parent.exp {
-        return Err(deny("child outlives its parent"));
+        return Err(deny("child outlives its parent").at("4h"));
     }
     if child.iat < parent.iat {
-        return Err(deny("child issued before its parent"));
+        return Err(deny("child issued before its parent").at("4j"));
     }
-    check_times(child, now, limits)?;
+    check_times(child, now, limits, ["4i", "4k", "4l"])?;
     // n, o.
-    let child_grant = grant(&child.authorization_details, limits.max_constraint_depth)?;
+    let child_grant = grant(&child.authorization_details, limits.max_constraint_depth).map_err(|e| e.or_at("4o"))?;
     // p. I4
     check_attenuation(parent_grant, &child_grant)?;
     // q. I5
     if par_hash != parent_hash {
-        return Err(deny("par_hash does not match the parent"));
+        return Err(deny("par_hash does not match the parent").at("4q"));
     }
     Ok(child_grant)
 }
@@ -340,32 +350,32 @@ fn check_attenuation(parent: &Grant, child: &Grant) -> Result<()> {
     let wildcard = Constraint::Wildcard;
     for (tool, c) in child {
         // p1.
-        let p = parent.get(tool).ok_or_else(|| deny(format!("tool {} not granted by the parent", tool)))?;
+        let p = parent.get(tool).ok_or_else(|| deny(format!("tool {} not granted by the parent", tool)).at("4p1"))?;
         // p2.
         if let Some(k) = c.named.keys().find(|k| !p.star && !p.named.contains_key(*k)) {
-            return Err(deny(format!("tool {} argument {} not named by the parent", tool, k)));
+            return Err(deny(format!("tool {} argument {} not named by the parent", tool, k)).at("4p2"));
         }
         for (k, (_, optional)) in &p.named {
             if !c.named.contains_key(k) && (!optional || c.star) {
-                return Err(deny(format!("tool {} argument {} dropped", tool, k)));
+                return Err(deny(format!("tool {} argument {} dropped", tool, k)).at("4p2"));
             }
         }
         if c.star && !p.star {
-            return Err(deny(format!("tool {} adds \"*\"", tool)));
+            return Err(deny(format!("tool {} adds \"*\"", tool)).at("4p2"));
         }
         // p3, p4.
         for (k, (child_constraint, child_optional)) in &c.named {
             let parent_constraint = match p.named.get(k) {
                 Some((pc, parent_optional)) => {
                     if *child_optional && !parent_optional {
-                        return Err(deny(format!("tool {} argument {} made optional", tool, k)));
+                        return Err(deny(format!("tool {} argument {} made optional", tool, k)).at("4p3"));
                     }
                     pc
                 }
                 None => &wildcard,
             };
             if !child_constraint.subsumes(parent_constraint) {
-                return Err(deny(format!("tool {} argument {} widened", tool, k)));
+                return Err(deny(format!("tool {} argument {} widened", tool, k)).at("4p4"));
             }
         }
     }
@@ -375,17 +385,17 @@ fn check_attenuation(parent: &Grant, child: &Grant) -> Result<()> {
 /// Step 6b, closed-world: an argument the map does not name passes only
 /// under `"*"`, and a required argument must be there.
 fn check_call(grant: &Grant, tool: &str, args: &Map<String, Value>) -> Result<()> {
-    let map = grant.get(tool).ok_or_else(|| deny(format!("tool {} not granted", tool)))?;
+    let map = grant.get(tool).ok_or_else(|| deny(format!("tool {} not granted", tool)).at("6b"))?;
     for (arg, value) in args {
         match map.named.get(arg) {
-            Some((constraint, _)) if !constraint.check(value) => return Err(deny(format!("argument {} out of bounds", arg))),
+            Some((constraint, _)) if !constraint.check(value) => return Err(deny(format!("argument {} out of bounds", arg)).at("6b")),
             Some(_) => {}
             None if map.star => {}
-            None => return Err(deny(format!("argument {} not allowed", arg))),
+            None => return Err(deny(format!("argument {} not allowed", arg)).at("6b")),
         }
     }
     if let Some((arg, _)) = map.named.iter().find(|(arg, (_, optional))| !optional && !args.contains_key(*arg)) {
-        return Err(deny(format!("argument {} missing", arg)));
+        return Err(deny(format!("argument {} missing", arg)).at("6b"));
     }
     Ok(())
 }
@@ -398,15 +408,15 @@ fn check_audiences(chain: &[Claims], policy: &Policy) -> Result<()> {
         any = true;
         let values: Vec<&str> = match aud {
             Value::String(s) => vec![s.as_str()],
-            Value::Array(items) => items.iter().map(|v| v.as_str().ok_or_else(|| deny("aud holds a non-string"))).collect::<Result<_>>()?,
-            _ => return Err(deny("aud is not a string or an array of strings")),
+            Value::Array(items) => items.iter().map(|v| v.as_str().ok_or_else(|| deny("aud holds a non-string").at("6c"))).collect::<Result<_>>()?,
+            _ => return Err(deny("aud is not a string or an array of strings").at("6c")),
         };
         if !policy.audience.is_some_and(|me| values.contains(&me)) {
-            return Err(deny("a token in the chain is for another audience"));
+            return Err(deny("a token in the chain is for another audience").at("6c"));
         }
     }
     if policy.require_chain_aud && !any {
-        return Err(deny("no token in the chain carries aud"));
+        return Err(deny("no token in the chain carries aud").at("6c"));
     }
     Ok(())
 }
@@ -430,7 +440,7 @@ impl ReplayGuard {
     pub fn check(&mut self, verified: &Verified, now: i64) -> Result<()> {
         self.seen.retain(|_, until| *until >= now);
         if self.seen.contains_key(&verified.pop_jti) {
-            return Err(deny("proof of possession replayed"));
+            return Err(deny("proof of possession replayed").at("7i"));
         }
         self.seen.insert(verified.pop_jti.clone(), verified.pop_iat + POP_IAT_TOLERANCE);
         Ok(())

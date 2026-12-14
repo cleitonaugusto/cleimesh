@@ -30,12 +30,13 @@ Current result:
 
 ```
 agree 229, differ 0, skipped 0, missing 0
-steps: 148 of 175 agreed denials at the expected step
+steps: 175 of 175 agreed denials at the expected step
 ```
 
-The 27 denials that stop at a different step are reorderings Section 8
-permits, not disagreements: this verifier refuses a structural fault (a
-malformed header or signature, a duplicate member, a value of the wrong JSON
-type) before reaching the semantic check a vector was written for. For
-example it rejects a duplicate member in the signed claims while scanning
-`jti` (step 2c), where the suite expects it at claims parsing (3b).
+Every denial stops at the step the suite expects. Headers are checked on
+their own (3a, 4a, 7a) before the signature; when signed claims do not
+decode, the failure is attributed to the first Section 8 check it fails
+(for example 3c for a `del_depth` of `false`, 3i for a `del_max_depth`
+written `3.0`, 4b4 for a child `del_depth` written `1.0`); and the
+`attenuating_agent_token` entry's structure (3m, 4n) is told apart from
+its constraints (3n, 4o).

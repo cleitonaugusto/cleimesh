@@ -173,8 +173,8 @@ pub fn derive_with(parent: &str, holder_key: &SigningKey, new_holder: &Jwk, tool
         authorization_details: details(tools, extra)?,
         extra: Map::new(),
     };
-    let parent_grant = crate::grant::grant(&parent_claims.authorization_details, MAX_CONSTRAINT_DEPTH)?;
-    crate::verify::check_link(&parent_claims, &parent_grant, &compact.signing_input_hash(), &child, now, &crate::Limits::default())?;
+    let parent_grant = crate::grant::grant(&parent_claims.authorization_details, MAX_CONSTRAINT_DEPTH, ["4n", "4o"])?;
+    crate::verify::check_link(&parent_claims, &parent_grant, &compact.signing_input_hash(), &child, None, now, &crate::Limits::default())?;
     child.sign(holder_key)
 }
 
@@ -237,7 +237,7 @@ pub fn pop_with_nonce(holder_key: &SigningKey, leaf: &str, tool: &str, args: &Va
 
 impl PopClaims {
     pub(crate) fn parse(payload: &[u8]) -> Result<Self> {
-        reject_duplicate_keys(payload)?;
+        reject_duplicate_keys(payload).map_err(|e| e.or_at("7b"))?;
         Ok(serde_json::from_slice(payload)?)
     }
 }

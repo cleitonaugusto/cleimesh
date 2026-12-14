@@ -86,12 +86,12 @@
   },
   {
     "id": "J.7.1",
-    "step": "7b",
+    "step": "7a",
     "verdict": "DENY"
   },
   {
     "id": "J.7.2",
-    "step": "7b",
+    "step": "7a",
     "verdict": "DENY"
   },
   {
@@ -116,27 +116,27 @@
   },
   {
     "id": "J.7.7",
-    "step": "4b",
+    "step": "4a",
     "verdict": "DENY"
   },
   {
     "id": "J.7.8",
-    "step": "4b",
+    "step": "4a",
     "verdict": "DENY"
   },
   {
     "id": "J.7.9",
-    "step": "4b",
+    "step": "4a",
     "verdict": "DENY"
   },
   {
     "id": "J.7.10",
-    "step": "7b",
+    "step": "7a",
     "verdict": "DENY"
   },
   {
     "id": "J.7.11",
-    "step": "7b",
+    "step": "7a",
     "verdict": "DENY"
   },
   {
@@ -195,7 +195,7 @@
   },
   {
     "id": "J.8.9",
-    "step": "3b",
+    "step": "3n",
     "verdict": "DENY"
   },
   {
@@ -638,7 +638,7 @@
   },
   {
     "id": "J.20.12",
-    "step": "7c",
+    "step": "7b",
     "verdict": "DENY"
   },
   {
@@ -702,17 +702,17 @@
   },
   {
     "id": "J.21.8",
-    "step": "3n",
+    "step": "3m",
     "verdict": "DENY"
   },
   {
     "id": "J.21.9",
-    "step": "3b",
+    "step": "3c",
     "verdict": "DENY"
   },
   {
     "id": "J.21.10",
-    "step": "3n",
+    "step": "3m",
     "verdict": "DENY"
   },
   {
@@ -742,17 +742,17 @@
   },
   {
     "id": "J.21.16",
-    "step": "3b",
+    "step": "3i",
     "verdict": "DENY"
   },
   {
     "id": "J.21.17",
-    "step": "3b",
+    "step": "3i",
     "verdict": "DENY"
   },
   {
     "id": "J.21.18",
-    "step": "3b",
+    "step": "3i",
     "verdict": "DENY"
   },
   {
@@ -901,7 +901,7 @@
   },
   {
     "id": "J.23.4",
-    "step": "2c",
+    "step": "3b",
     "verdict": "DENY"
   },
   {
@@ -921,12 +921,12 @@
   },
   {
     "id": "J.24.4",
-    "step": "4b5",
+    "step": "4b4",
     "verdict": "DENY"
   },
   {
     "id": "J.24.5",
-    "step": "4b5",
+    "step": "4b4",
     "verdict": "DENY"
   },
   {
@@ -946,7 +946,7 @@
   },
   {
     "id": "J.24.9",
-    "step": "4b5",
+    "step": "4b",
     "verdict": "DENY"
   },
   {
@@ -970,42 +970,42 @@
   },
   {
     "id": "J.25.3",
-    "step": "4o",
+    "step": "4n",
     "verdict": "DENY"
   },
   {
     "id": "J.25.4",
-    "step": "4o",
+    "step": "4n",
     "verdict": "DENY"
   },
   {
     "id": "J.25.5",
-    "step": "4o",
+    "step": "4n",
     "verdict": "DENY"
   },
   {
     "id": "J.25.6",
-    "step": "4o",
+    "step": "4n",
     "verdict": "DENY"
   },
   {
     "id": "J.25.7",
-    "step": "3n",
+    "step": "3m",
     "verdict": "DENY"
   },
   {
     "id": "J.25.8",
-    "step": "4o",
+    "step": "4n",
     "verdict": "DENY"
   },
   {
     "id": "J.25.9",
-    "step": "3n",
+    "step": "3m",
     "verdict": "DENY"
   },
   {
     "id": "J.25.10",
-    "step": "4b5",
+    "step": "4b3",
     "verdict": "DENY"
   },
   {

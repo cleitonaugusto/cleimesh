@@ -131,13 +131,11 @@ impl<'a> Compact<'a> {
 
     /// The `jti` read before the signature is checked, only for the chain's
     /// cycle detection (step 2c). Untrusted.
+    /// A repeated member is not an error here: duplicates are refused when
+    /// the verified claims are parsed (steps 3b and 4b).
     pub fn unverified_jti(&self) -> Result<String> {
-        #[derive(Deserialize)]
-        struct Jti {
-            jti: String,
-        }
-        let jti: Jti = serde_json::from_slice(&unb64(self.payload_b64)?).map_err(|_| deny("payload has no string jti"))?;
-        Ok(jti.jti)
+        let payload: serde_json::Value = serde_json::from_slice(&unb64(self.payload_b64)?).map_err(|_| deny("payload is not JSON"))?;
+        payload.get("jti").and_then(serde_json::Value::as_str).map(str::to_string).ok_or_else(|| deny("payload has no string jti"))
     }
 }
 

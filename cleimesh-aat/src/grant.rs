@@ -24,23 +24,23 @@ pub(crate) struct ArgMap {
 /// Tool identifier → its normalized constraint map.
 pub(crate) type Grant = BTreeMap<String, ArgMap>;
 
-/// Steps 3m/3n, 4n/4o and 6a: exactly one `attenuating_agent_token` entry,
-/// whose `tools` is an object of objects, every constraint in it well-formed
-/// and at most `max_depth` deep. Entries of other types are ignored.
-pub(crate) fn grant(details: &[Value], max_depth: usize) -> Result<Grant> {
+/// Steps 3m/3n and 4n/4o: exactly one `attenuating_agent_token` entry,
+/// whose `tools` is an object of objects (`steps[0]`), every constraint in it
+/// well-formed and at most `max_depth` deep (`steps[1]`). Entries of other
+/// types are ignored.
+pub(crate) fn grant(details: &[Value], max_depth: usize, steps: [&'static str; 2]) -> Result<Grant> {
+    let [structure, constraints] = steps;
     let mut entries = details.iter().filter(|d| d.get("type").and_then(Value::as_str) == Some(AAT_TYPE));
-    let entry = entries.next().ok_or_else(|| deny("no attenuating_agent_token entry"))?;
+    let entry = entries.next().ok_or_else(|| deny("no attenuating_agent_token entry").at(structure))?;
     if entries.next().is_some() {
-        return Err(deny("more than one attenuating_agent_token entry"));
+        return Err(deny("more than one attenuating_agent_token entry").at(structure));
     }
-    let tools = entry.get("tools").and_then(Value::as_object).ok_or_else(|| deny("attenuating_agent_token entry has no tools object"))?;
-    tools
-        .iter()
-        .map(|(tool, map)| {
-            let map = map.as_object().ok_or_else(|| deny(format!("tool {}: constraint map is not an object", tool)))?;
-            Ok((tool.clone(), arg_map(tool, map, max_depth)?))
-        })
-        .collect()
+    let tools = entry.get("tools").and_then(Value::as_object).ok_or_else(|| deny("attenuating_agent_token entry has no tools object").at(structure))?;
+    let mut maps = Vec::with_capacity(tools.len());
+    for (tool, map) in tools {
+        maps.push((tool, map.as_object().ok_or_else(|| deny(format!("tool {}: constraint map is not an object", tool)).at(structure))?));
+    }
+    maps.into_iter().map(|(tool, map)| Ok((tool.clone(), arg_map(tool, map, max_depth).map_err(|e| e.or_at(constraints))?))).collect()
 }
 
 fn arg_map(tool: &str, map: &Map<String, Value>, max_depth: usize) -> Result<ArgMap> {

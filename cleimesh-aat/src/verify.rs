@@ -146,21 +146,25 @@ pub fn verify_json(presentation: &Presentation, policy: &Policy, tool: &str, arg
         .iter()
         .find_map(|anchor| compacts[0].verify(&anchor.jwk, AAT_TYP).ok().map(|p| (p, anchor)))
         .ok_or_else(|| deny("root token not signed by a trust anchor").at("3b"))?;
-    let root = parse_claims(&root_payload).map_err(|e| e.or_at("3b"))?;
+    reject_duplicate_keys(&root_payload).map_err(|e| e.or_at("3b"))?;
+    let root = Claims::parse(&root_payload).map_err(|e| e.or_at(root_decode_step(&root_payload, anchor, policy.now, limits)))?;
     check_root(&root, anchor, policy.now, limits)?;
     // 3m, 3n.
-    let mut grants = vec![grant(&root.authorization_details, limits.max_constraint_depth).map_err(|e| e.or_at("3n"))?];
+    let mut grants = vec![grant(&root.authorization_details, limits.max_constraint_depth, ["3m", "3n"])?];
+    admissible_details(&root_payload).map_err(|e| e.or_at("3n"))?;
 
     // 4.
     let mut claims = vec![root.clone()];
     for pair in compacts.windows(2) {
         let (parent_compact, child_compact) = (&pair[0], &pair[1]);
         let parent = claims.last().expect("chain starts with the root");
-        // 4a (header and signature checked together by verify), then parse.
+        // 4a, then 4b: the signature, then the claims.
+        child_compact.check_header(AAT_TYP).map_err(|e| e.or_at("4a"))?;
         let child_payload = child_compact.verify(&parent.cnf.jwk, AAT_TYP).map_err(|e| e.or_at("4b"))?;
-        let child = parse_claims(&child_payload).map_err(|e| e.or_at("4b5"))?;
+        reject_duplicate_keys(&child_payload).map_err(|e| e.or_at("4b"))?;
+        let child = Claims::parse(&child_payload).map_err(|e| e.or_at(child_decode_step(&child_payload)))?;
         let parent_grant = grants.last().expect("one grant per token");
-        let child_grant = check_link(parent, parent_grant, &parent_compact.signing_input_hash(), &child, policy.now, limits)?;
+        let child_grant = check_link(parent, parent_grant, &parent_compact.signing_input_hash(), &child, Some(&child_payload), policy.now, limits)?;
         claims.push(child);
         grants.push(child_grant);
     }
@@ -174,10 +178,9 @@ pub fn verify_json(presentation: &Presentation, policy: &Policy, tool: &str, arg
 
     // 7a, 7b before 6b: whoever does not hold the leaf key can't make us
     // evaluate constraints.
-    let pop_payload = Compact::parse(&presentation.pop)
-        .map_err(|e| e.or_at("7b"))?
-        .verify(&leaf.cnf.jwk, POP_TYP)
-        .map_err(|e| e.or_at("7b"))?;
+    let pop_compact = Compact::parse(&presentation.pop).map_err(|e| e.or_at("7a"))?;
+    pop_compact.check_header(POP_TYP).map_err(|e| e.or_at("7a"))?;
+    let pop_payload = pop_compact.verify(&leaf.cnf.jwk, POP_TYP).map_err(|e| e.or_at("7b"))?;
     let pop = PopClaims::parse(&pop_payload).map_err(|e| e.or_at("7c"))?;
 
     // 6a was `grant`. 6b.
@@ -237,18 +240,88 @@ pub fn verify_json(presentation: &Presentation, policy: &Policy, tool: &str, arg
     Ok(Verified { root, leaf, chain: claims, pop_jti: pop.jti, pop_iat: pop.iat })
 }
 
-/// Claims of a token whose signature passed, with the numbers of its
-/// `authorization_details` read as written (section 3.4).
-fn parse_claims(payload: &[u8]) -> Result<Claims> {
-    let claims = Claims::parse(payload)?;
+/// The numbers of a verified token's `authorization_details`, read as
+/// written, are admissible (section 3.4): part of steps 3n and 4o.
+fn admissible_details(payload: &[u8]) -> Result<()> {
     #[derive(Deserialize)]
     struct Details<'a> {
         #[serde(borrow)]
         authorization_details: &'a RawValue,
     }
     let details: Details = serde_json::from_slice(payload)?;
-    admissible_numbers(details.authorization_details.get())?;
-    Ok(claims)
+    admissible_numbers(details.authorization_details.get())
+}
+
+/// An integer in the section 3.2 sense: written without a fraction or an
+/// exponent, so serde reads it as one.
+fn int(v: Option<&Value>) -> Option<i64> {
+    v.and_then(Value::as_i64)
+}
+
+fn non_neg_int(v: Option<&Value>) -> Option<u64> {
+    v.and_then(Value::as_u64)
+}
+
+fn non_empty_str(v: Option<&Value>) -> bool {
+    v.and_then(Value::as_str).is_some_and(|s| !s.is_empty())
+}
+
+fn public_jwk(cnf: Option<&Value>) -> bool {
+    cnf.and_then(|c| c.get("jwk")).and_then(|j| serde_json::from_value::<crate::Jwk>(j.clone()).ok()).is_some_and(|j| j.verifying_key().is_ok())
+}
+
+/// Which section 8 step a root whose claims do not decode fails first. The
+/// claims are walked in step order, so the reported step is the first check
+/// a step-by-step verifier would fail. Only used on the deny path.
+fn root_decode_step(payload: &[u8], anchor: &TrustAnchor, now: i64, limits: &Limits) -> &'static str {
+    let Ok(v) = serde_json::from_slice::<Value>(payload) else { return "3b" };
+    let (Some(iat), Some(exp)) = (int(v.get("iat")), int(v.get("exp"))) else { return "3b" };
+    if non_neg_int(v.get("del_depth")) != Some(0) {
+        return "3c";
+    }
+    if v.get("par_hash").is_some() {
+        return "3d";
+    }
+    for (failed, step) in [(exp <= now, "3e"), (iat > now + limits.max_iat_skew, "3f"), (exp <= iat, "3g"), (exp > iat + limits.max_token_lifetime, "3h")] {
+        if failed {
+            return step;
+        }
+    }
+    if non_neg_int(v.get("del_max_depth")).is_none_or(|d| d > limits.max_delegation_depth as u64) {
+        return "3i";
+    }
+    if !non_empty_str(v.get("jti")) {
+        return "3j";
+    }
+    if !v.get("iss").and_then(Value::as_str).is_some_and(|iss| is_uri(iss) && iss == anchor.iss) {
+        return "3k";
+    }
+    if !public_jwk(v.get("cnf")) {
+        return "3l";
+    }
+    if !v.get("authorization_details").is_some_and(Value::is_array) {
+        return "3m";
+    }
+    "3b"
+}
+
+/// Which of steps 4b1 to 4b5 a child whose claims do not decode fails first.
+fn child_decode_step(payload: &[u8]) -> &'static str {
+    let Ok(v) = serde_json::from_slice::<Value>(payload) else { return "4b" };
+    if !non_empty_str(v.get("jti")) {
+        return "4b1";
+    }
+    if !public_jwk(v.get("cnf")) {
+        return "4b2";
+    }
+    if !v.get("authorization_details").is_some_and(Value::is_array) {
+        return "4b3";
+    }
+    let depth_ok = |k| non_neg_int(v.get(k)).is_some_and(|d| d <= u32::MAX as u64);
+    if !depth_ok("del_depth") || !depth_ok("del_max_depth") {
+        return "4b4";
+    }
+    "4b5"
 }
 
 fn canonical(v: &Value) -> Result<Vec<u8>> {
@@ -302,7 +375,9 @@ fn check_times(token: &Claims, now: i64, limits: &Limits, steps: [&'static str; 
 /// Steps 4b1 to 4q for a child whose signature under `parent.cnf.jwk` is
 /// already checked (or, when deriving, about to be made). `parent_hash` is
 /// the hash of the parent's JWS Signing Input. Returns the child's grant.
-pub(crate) fn check_link(parent: &Claims, parent_grant: &Grant, parent_hash: &str, child: &Claims, now: i64, limits: &Limits) -> Result<Grant> {
+/// `child_payload` is the child's verified payload, when there is one, so
+/// the numbers of its `authorization_details` are checked as written (4o).
+pub(crate) fn check_link(parent: &Claims, parent_grant: &Grant, parent_hash: &str, child: &Claims, child_payload: Option<&[u8]>, now: i64, limits: &Limits) -> Result<Grant> {
     // b1, b2, b5.
     if child.jti.is_empty() {
         return Err(deny("child jti is empty").at("4b1"));
@@ -335,7 +410,10 @@ pub(crate) fn check_link(parent: &Claims, parent_grant: &Grant, parent_hash: &st
     }
     check_times(child, now, limits, ["4i", "4k", "4l"])?;
     // n, o.
-    let child_grant = grant(&child.authorization_details, limits.max_constraint_depth).map_err(|e| e.or_at("4o"))?;
+    let child_grant = grant(&child.authorization_details, limits.max_constraint_depth, ["4n", "4o"])?;
+    if let Some(payload) = child_payload {
+        admissible_details(payload).map_err(|e| e.or_at("4o"))?;
+    }
     // p. I4
     check_attenuation(parent_grant, &child_grant)?;
     // q. I5

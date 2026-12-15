@@ -82,6 +82,11 @@ const GIT_FLAGS_REFUSED_WHEN_TAINTED: &[&str] = &["--output", "--ext-diff", "--n
 /// git config driver. An agent reads with `cat`/`head`/`tail` instead.
 const READERS: &[&str] = &["cat", "head", "tail", "wc", "grep", "rg", "diff"];
 
+/// Reader flags that run a program: ripgrep's `--pre` runs a command on every
+/// file it searches and `--hostname-bin` runs one for hyperlinks, so
+/// `rg --pre=bash x payload.sh` would run a script. Refused once tainted (S13).
+const READER_FLAGS_REFUSED_WHEN_TAINTED: &[&str] = &["--pre", "--hostname-bin"];
+
 /// Programs whose output comes from outside: a command that runs one of
 /// them taints the session. Matched on every word of the command.
 const NETWORK_PROGRAMS: &[&str] = &["curl", "wget", "gh", "nc", "ncat", "netcat", "socat", "ssh", "scp", "sftp", "rsync", "ftp", "telnet", "http", "https", "xh", "aria2c"];
@@ -454,6 +459,9 @@ impl Policy {
                 }
                 match plain_words(cmd) {
                     None => deny(format!("shell operators (pipes, lists, substitution, redirection, variables) {after}")),
+                    Some(words) if READERS.contains(&program_name(&words[0])) && words.iter().skip(1).any(|w| READER_FLAGS_REFUSED_WHEN_TAINTED.iter().any(|f| w == f || w.starts_with(&format!("{f}=")))) => {
+                        deny(format!("`{}` with {} {after}: the flag runs a program", program_name(&words[0]), READER_FLAGS_REFUSED_WHEN_TAINTED.join(", ")))
+                    }
                     Some(words) if self.allowed_when_tainted(&words).is_none() && READERS.contains(&program_name(&words[0])) => {
                         // Every argument that isn't a flag is read as a path: outside the
                         // project, or a secret, and the read is refused.
@@ -1044,6 +1052,11 @@ mod tests {
         }
         // `less` is not a plain reader: LESSOPEN/lesspipe runs a program on the file.
         assert!(matches!(p.decide("Bash", &bash("less README.md"), true), Verdict::Deny(_)));
+        // Nor is `rg` with a flag that runs a program on the files it reads (S13).
+        for c in ["rg --pre=bash x payload.sh", "rg --pre bash x payload.sh", "rg --hostname-bin=./payload.sh x src", "rg --hostname-bin ./payload.sh x"] {
+            assert!(matches!(p.decide("Bash", &bash(c), true), Verdict::Deny(_)), "{c}");
+        }
+        assert_eq!(p.decide("Bash", &bash("rg --pre-glob '*.gz' TODO"), true), Verdict::Allow { taints: false });
     }
 
     #[test]

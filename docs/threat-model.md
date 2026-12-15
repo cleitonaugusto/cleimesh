@@ -5,7 +5,7 @@ protection names the test that checks it; each limit is stated plainly. If
 you find a way around a protection listed here, please report it privately
 (see [SECURITY.md](../SECURITY.md)).
 
-Last reviewed: 2026-10-13, alpha. Only the latest commit is supported.
+Last reviewed: 2026-12-14, alpha. Only the latest commit is supported.
 
 ## What is being protected
 
@@ -211,7 +211,8 @@ granted directory, file names never. Tests: `cleimesh-p2p/tests/report.rs`,
 | No central redaction of secrets in logs and errors | a secret printed by a tool could reach a log | S15 |
 | WASI preview2 has no per-call grants | refused rather than run with the wrong grants | R6 |
 | `host_in` on a native server behind `mcp wrap` checks the argument, not the connection | a redirect or DNS rebinding can take that server past the allowlist; sandboxed tools go through `http_fetch` instead | S19 |
-| No independent security review yet | a first review by the project's own assistant fixed three issues (a wrapped server called under another server's token, an allowance spend ledger reset on restart, IPv6 forms embedding private addresses); an outside review is still to come | S13 |
+| The coding-agent guard refuses a query or fragment on a tainted session's web fetches, not the path | a URL path can still carry a little data out to any host; restrict web fetches to known hosts in the agent's own settings where that matters | S13 |
+| No independent security review yet | two reviews by the project's own assistant fixed five issues (a wrapped server called under another server's token, an allowance spend ledger reset on restart, IPv6 forms embedding private addresses; then a host buffer sized by a guest-supplied length before its bounds check, and `rg --pre`/`--hostname-bin` running a program in a tainted session); an outside review is still to come | S13 |
 
 ## Reporting
 

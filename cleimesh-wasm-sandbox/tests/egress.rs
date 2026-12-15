@@ -256,3 +256,23 @@ async fn builtin_fetch_url_cannot_carry_a_secret_off_the_grant_through_a_redirec
     assert_eq!(hops.len(), 2);
     assert!(hops[1].refused.is_some());
 }
+
+/// A request length past the guest's memory traps with a clear reason
+/// instead of a host allocation sized by the guest (S13).
+#[tokio::test]
+async fn a_request_outside_guest_memory_is_refused_before_allocating() {
+    use cleimesh_wasm_sandbox::{SandboxConfig, WasmSandbox};
+    let guest = r#"(module
+  (import "cleimesh" "http_fetch" (func $fetch (param i32 i32) (result i64)))
+  (memory (export "memory") 1)
+  (func (export "cleimesh_alloc") (param i32) (result i32) i32.const 1024)
+  (func (export "cleimesh_execute") (param i32 i32) (result i64)
+    i32.const 0 i32.const -1 call $fetch))"#;
+    let config = SandboxConfig { egress: Some(egress(&["api.test"], loopback())), ..Default::default() };
+    let sandbox = WasmSandbox::new(SandboxConfig::default()).unwrap();
+    sandbox.register_wasm_module("fetch", guest.as_bytes().to_vec()).unwrap();
+    let payload = cleimesh_core::ToolPayload { tool_name: "fetch".into(), arguments: serde_json::json!({}), timeout_ms: Some(10_000) };
+    let (result, _) = sandbox.execute_observed("fetch", payload, &config).await;
+    let err = format!("{:?}", result.unwrap_err());
+    assert!(err.contains("outside the guest's memory"), "{err}");
+}

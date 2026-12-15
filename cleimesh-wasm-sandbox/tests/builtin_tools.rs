@@ -254,3 +254,17 @@ async fn execute_observed_notes_the_directories_touched() {
     assert!(result.is_err());
     assert_eq!(fs.grants[1].read.iter().map(|c| c.join("/")).collect::<Vec<_>>(), vec!["docs"], "a failed call is observed too");
 }
+
+/// A guest that claims a 4 GiB output buffer must get an error, not make the
+/// host allocate that much before the bounds check (S13).
+#[tokio::test]
+async fn an_output_buffer_outside_guest_memory_is_refused_before_allocating() {
+    let lying = r#"(module
+        (memory (export "memory") 1)
+        (func (export "cleimesh_alloc") (param i32) (result i32) i32.const 1024)
+        (func (export "cleimesh_execute") (param i32 i32) (result i64) i64.const 4294967295))"#;
+    let sb = WasmSandbox::new(SandboxConfig::default()).unwrap();
+    sb.register_wasm_module("liar", lying.as_bytes().to_vec()).unwrap();
+    let err = run(&sb, "liar", json!({})).await.unwrap_err();
+    assert!(err.contains("outside its memory"), "{err}");
+}

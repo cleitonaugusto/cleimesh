@@ -112,9 +112,13 @@ impl SandboxInstance {
             .map_err(anyhow::Error::from).context("tool execution failed")?;
         let (out_ptr, out_len) = ((packed >> 32) as u32, packed as u32);
 
-        let mut output = vec![0u8; out_len as usize];
-        self.memory.read(&*store, out_ptr as usize, &mut output)
-            .context("guest returned an output buffer outside its memory")?;
+        // Bounds first, then copy: the length comes from the guest, and
+        // allocating it up front lets a module ask the host for 4 GiB.
+        let output = (out_ptr as usize)
+            .checked_add(out_len as usize)
+            .and_then(|end| self.memory.data(&*store).get(out_ptr as usize..end))
+            .context("guest returned an output buffer outside its memory")?
+            .to_vec();
 
         if let Some(dealloc) = &self.dealloc {
             dealloc.call_async(&mut *store, (in_ptr, input_len)).await.ok();

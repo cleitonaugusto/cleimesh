@@ -324,8 +324,12 @@ pub fn add_to_linker(linker: &mut wasmtime::Linker<crate::SandboxData>) -> anyho
                 let Some(Extern::Memory(memory)) = caller.get_export("memory") else {
                     wasmtime::bail!("module does not export 'memory'");
                 };
-                let mut raw = vec![0u8; len as usize];
-                memory.read(&caller, ptr as usize, &mut raw)?;
+                // Bounds first, then copy: `len` comes from the guest.
+                let raw = (ptr as usize)
+                    .checked_add(len as usize)
+                    .and_then(|end| memory.data(&caller).get(ptr as usize..end))
+                    .ok_or_else(|| wasmtime::format_err!("http_fetch request outside the guest's memory"))?
+                    .to_vec();
                 let reply = match (caller.data().config.egress.clone(), serde_json::from_slice::<Request>(&raw)) {
                     (None, _) => serde_json::json!({"error": "network not granted"}),
                     (Some(_), Err(e)) => serde_json::json!({"error": format!("bad request: {e}")}),

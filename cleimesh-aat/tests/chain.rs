@@ -272,3 +272,50 @@ fn rfc8037_vectors() {
     let jws = format!("{}.{}", input, URL_SAFE_NO_PAD.encode(key.sign(input.as_bytes()).to_bytes()));
     assert_eq!(jws, "eyJhbGciOiJFZERTQSJ9.RXhhbXBsZSBvZiBFZDI1NTE5IHNpZ25pbmc.hgyY0il_MGCjP0JzlnLWG1PPOt7-09PGcvMg3AIbQR6dWbhijcNR4ki4iylGjg5BhVsPt9g7sVvpAr_MuM0KAg");
 }
+
+/// A repeated header member is refused at 3a, 4a or 7a (C1): a parser that
+/// kept the first `typ` and one that kept the last would disagree on the
+/// type, so neither reading is taken.
+#[test]
+fn repeated_header_member_is_refused() {
+    let ch = chain();
+    let args = json!({"message": "hello"});
+    let resign = |token: &str, key: &SigningKey, header: &str| {
+        let input = format!("{}.{}", URL_SAFE_NO_PAD.encode(header), token.split('.').nth(1).unwrap());
+        format!("{}.{}", input, URL_SAFE_NO_PAD.encode(key.sign(input.as_bytes()).to_bytes()))
+    };
+    let step = |r: Result<Verified>| r.err().and_then(|e| e.1);
+
+    let root = resign(&ch.root, &ch.a, r#"{"alg":"Ed25519","typ":"aat-pop+jwt","typ":"aat+jwt"}"#);
+    let p = Presentation { chain: vec![root, ch.child.clone()], pop: present(&ch, "echo", &args, Some("node-A")).pop };
+    assert_eq!(step(check(&ch, &p, "echo", &args)), Some("3a"));
+
+    let mut p = present(&ch, "echo", &args, Some("node-A"));
+    p.pop = resign(&p.pop, &ch.c, r#"{"alg":"Ed25519","typ":"aat+jwt","typ":"aat-pop+jwt"}"#);
+    assert_eq!(step(check(&ch, &p, "echo", &args)), Some("7a"));
+
+    // The same header without the repeat is accepted.
+    let mut p = present(&ch, "echo", &args, Some("node-A"));
+    p.pop = resign(&p.pop, &ch.c, r#"{"alg":"Ed25519","typ":"aat-pop+jwt"}"#);
+    check(&ch, &p, "echo", &args).unwrap();
+}
+
+/// Two anchors sharing a key under different issuers (C6): the root is
+/// accepted when its iss names either of them, whatever their order, and
+/// refused at 3k when it names neither.
+#[test]
+fn anchors_sharing_a_key_do_not_depend_on_order() {
+    let ch = chain();
+    let args = json!({"message": "hello"});
+    let p = present(&ch, "echo", &args, Some("node-A"));
+    let other = "urn:cleimesh:node:A-old";
+    for anchors in [
+        [TrustAnchor::new(other, jwk(&ch.a)), TrustAnchor::new(NODE, jwk(&ch.a))],
+        [TrustAnchor::new(NODE, jwk(&ch.a)), TrustAnchor::new(other, jwk(&ch.a))],
+    ] {
+        verify(&p, &Policy::for_audience(&anchors, "node-A", NOW), "echo", &args).unwrap();
+    }
+    let anchors = [TrustAnchor::new(other, jwk(&ch.a)), TrustAnchor::new("urn:cleimesh:node:B", jwk(&ch.a))];
+    let r = verify(&p, &Policy::for_audience(&anchors, "node-A", NOW), "echo", &args);
+    assert_eq!(r.err().and_then(|e| e.1), Some("3k"));
+}

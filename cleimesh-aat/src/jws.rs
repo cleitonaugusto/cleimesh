@@ -7,6 +7,7 @@ use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::token::reject_duplicate_keys;
 use crate::{deny, Error, Result};
 
 /// The JWS `alg` for Ed25519 (RFC 9864). Anything else, `none` and the
@@ -73,6 +74,9 @@ pub(crate) struct Compact<'a> {
     pub payload_b64: &'a str,
     signature: Vec<u8>,
     header: serde_json::Map<String, serde_json::Value>,
+    /// The decoded header as sent, for the duplicate member check: the map
+    /// above keeps only the last of a repeated member.
+    header_json: Vec<u8>,
 }
 
 impl<'a> Compact<'a> {
@@ -81,20 +85,25 @@ impl<'a> Compact<'a> {
         let (Some(header), Some(payload), Some(signature), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
             return Err(deny("not a compact JWS"));
         };
-        let header = serde_json::from_slice(&unb64(header)?).map_err(|_| deny("invalid JWS header"))?;
+        let header_json = unb64(header)?;
+        let header = serde_json::from_slice(&header_json).map_err(|_| deny("invalid JWS header"))?;
         Ok(Compact {
             signing_input: &token[..token.len() - signature.len() - 1],
             payload_b64: payload,
             signature: unb64(signature)?,
             header,
+            header_json,
         })
     }
 
-    /// Steps 3a, 4a and 7a: `alg` on the allowlist, `typ` exactly `typ`, and
+    /// Steps 3a, 4a and 7a: no repeated member (a parser that kept the first
+    /// `typ` and one that kept the last would disagree on the type),
+    /// `alg` on the allowlist, `typ` exactly `typ`, and
     /// no `crit` (this enforcement point understands no extension header, so
     /// any `crit` lists one it does not, or is malformed). Keys named by
     /// header parameters (`jwk`, `jku`, `x5c`, ...) are never used.
     pub fn check_header(&self, typ: &str) -> Result<()> {
+        reject_duplicate_keys(&self.header_json).map_err(|_| deny("JWS header repeats a member"))?;
         let alg = self.header.get("alg").and_then(serde_json::Value::as_str);
         if alg != Some(ALG) {
             return Err(deny(format!("JWS alg {:?} is not allowed", alg)));

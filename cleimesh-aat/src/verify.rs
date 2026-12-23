@@ -141,11 +141,13 @@ pub fn verify_json(presentation: &Presentation, policy: &Policy, tool: &str, arg
 
     // 3a, 3b. Header, then the signature, then parse.
     compacts[0].check_header(AAT_TYP).map_err(|e| e.or_at("3a"))?;
-    let (root_payload, anchor) = policy
-        .trust_anchors
-        .iter()
-        .find_map(|anchor| compacts[0].verify(&anchor.jwk, AAT_TYP).ok().map(|p| (p, anchor)))
-        .ok_or_else(|| deny("root token not signed by a trust anchor").at("3b"))?;
+    // Any anchor whose key verifies the signature may be the one whose
+    // issuer the root names (3k): anchors can share a key under different
+    // issuers (rotation, aliasing), and their order must not decide.
+    let mut verifying = policy.trust_anchors.iter().filter_map(|anchor| compacts[0].verify(&anchor.jwk, AAT_TYP).ok().map(|p| (p, anchor)));
+    let (root_payload, first) = verifying.next().ok_or_else(|| deny("root token not signed by a trust anchor").at("3b"))?;
+    let root_iss = serde_json::from_slice::<Value>(&root_payload).ok().and_then(|v| v.get("iss").and_then(Value::as_str).map(str::to_string));
+    let anchor = std::iter::once(first).chain(verifying.map(|(_, anchor)| anchor)).find(|anchor| root_iss.as_deref() == Some(anchor.iss.as_str())).unwrap_or(first);
     reject_duplicate_keys(&root_payload).map_err(|e| e.or_at("3b"))?;
     let root = Claims::parse(&root_payload).map_err(|e| e.or_at(root_decode_step(&root_payload, anchor, policy.now, limits)))?;
     check_root(&root, anchor, policy.now, limits)?;

@@ -59,7 +59,7 @@ Flags de token: sandbox `--read DIR`, `--write DIR`, `--network`, `--max-instruc
 ## Configurar um agente
 
 ```sh
-cleimesh setup openclaw --read ~/code/proj --nao-confiavel ~/mail/entrada --write ~/mail/saida --dry-run
+cleimesh setup openclaw --nao-confiavel ~/mail/entrada --write ~/mail/saida --dry-run
 cleimesh setup hermes --nao-confiavel ~/mail/entrada --write ~/mail/saida
 ```
 

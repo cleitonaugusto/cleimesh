@@ -59,7 +59,7 @@ Token flags: sandbox `--read DIR`, `--write DIR`, `--network`, `--max-instructio
 ## Set up an agent
 
 ```sh
-cleimesh setup openclaw --read ~/code/proj --untrusted ~/mail/inbox --write ~/mail/out --dry-run
+cleimesh setup openclaw --untrusted ~/mail/inbox --write ~/mail/out --dry-run
 cleimesh setup hermes --untrusted ~/mail/inbox --write ~/mail/out
 ```
 
